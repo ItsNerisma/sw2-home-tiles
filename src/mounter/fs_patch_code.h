@@ -1,0 +1,30 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define FS_PATCH_CODE_CAVES 11u
+#define FS_PATCH_READER_CAVES 13u
+#define FS_PATCH_CODE_CAVE_BYTES 16u
+
+/* Builds the cave program that replaces FUN_001e8950's code-info zeroing.
+ * `caves` holds FS_PATCH_CODE_CAVES distinct 16-byte-aligned addresses in FS
+ * text; `out` receives one 16-byte block per cave. */
+bool fsPatchBuildCodeInfo(const uint64_t caves[FS_PATCH_CODE_CAVES],
+                          uint64_t site,
+                          uint8_t out[FS_PATCH_CODE_CAVES]
+                                    [FS_PATCH_CODE_CAVE_BYTES]);
+
+/* Builds SeedSwap's "NCA reader" wrapper around FUN_0002de60 (13 caves). On
+ * a mode-1 failure it retries with mode 0, whose sign1/sign2 branches are
+ * disabled by the hdr1/hdr2 patches, then marks the object's byte 3. */
+bool fsPatchBuildReader(const uint64_t caves[FS_PATCH_READER_CAVES],
+                        uint64_t site,
+                        uint8_t out[FS_PATCH_READER_CAVES]
+                                  [FS_PATCH_CODE_CAVE_BYTES]);
+
+/* Encodes a B/BL with a 26-bit immediate when from/to are 4-byte aligned and
+ * within +-128 MiB. */
+bool fsPatchMakeBranch(uint32_t opcode, uint64_t from, uint64_t to,
+                       uint32_t* out);
