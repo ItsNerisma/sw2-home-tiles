@@ -5,6 +5,7 @@
 #include "hook.h"
 #include "installed_donor.h"
 #include "log.h"
+#include "power.h"
 #include "registry.h"
 #include "sync.h"
 
@@ -110,6 +111,7 @@ int main(void) {
         bootStop(&boot);
         return 4;
     }
+    syncAdoptInstalled();
     const u64 t_init = armGetSystemTick();
 
     logLine("mounter: SD mounted, scanning %s", NRO_MOUNTER_DIR);
@@ -131,17 +133,27 @@ int main(void) {
             (unsigned long long)elapsedMs(t_init, t_sync),
             (unsigned long long)elapsedMs(t_sync, t_hook),
             (unsigned long long)elapsedMs(t_start, t_hook));
+    if (!powerInitialize()) {
+        logLine("mounter: PSC shutdown notifications unavailable");
+    }
     if (!hook_ready) {
         logLine("mounter: PM hook unavailable; sync still runs");
+        u32 ticks = 0;
         for (;;) {
-            svcSleepThread(5000000000ull);
-            syncPoll();
+            (void)powerPoll(syncUnmountAll);
+            svcSleepThread(250000000ull);
+            if (++ticks >= 20u) {
+                ticks = 0;
+                syncPoll();
+            }
         }
     }
 
     u32 loops = 0;
     for (;;) {
+        (void)powerPoll(syncUnmountAll);
         hookPoll(&hook, HOOK_WAIT_NS);
+        (void)powerPoll(syncUnmountAll);
         if (++loops >= SYNC_POLL_EVERY_LOOPS) {
             loops = 0;
             syncPoll();

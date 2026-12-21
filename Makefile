@@ -19,6 +19,7 @@ MONTER_C_SOURCES := \
     src/mounter/main.c \
     src/mounter/boot.c \
     src/mounter/child_sm.c \
+    src/mounter/power.c \
     src/mounter/child_fs.c \
     src/mounter/installed_donor.c \
     src/mounter/tickets.c \
@@ -73,7 +74,8 @@ probe: $(BUILD)/probe.nso
 probe_fs: $(BUILD)/probe_fs.nso
 
 check:
-	$(CC) $(CFLAGS) -fsyntax-only $(MONTER_C_SOURCES) $(STUB_C_SOURCES) \
+	$(CC) $(CFLAGS) -fsyntax-only $(MONTER_C_SOURCES)
+	$(CC) $(CFLAGS) -fsyntax-only $(STUB_C_SOURCES) \
 	    $(PROBE_C_SOURCES) $(PROBE_FS_C_SOURCES)
 
 # Header changes must rebuild every object: a stale child_sm.o linked the old

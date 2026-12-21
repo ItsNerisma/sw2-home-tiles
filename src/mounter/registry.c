@@ -18,6 +18,7 @@
  * after pushing a HOME record). */
 #define NS_COMMAND_INVALIDATE_APPLICATION_CONTROL_DATA 404u
 #define NS_APPLICATION_EVENT_PRESENT 3u
+#define REGISTRY_LIST_PAGE_KEYS 16u
 
 typedef struct {
     u8 last_event;
@@ -34,6 +35,10 @@ static Service g_app_manager;
 static bool g_ncm_ready;
 static bool g_ns_ready;
 static bool g_app_manager_ready;
+
+/* Static buffers keep the child stack free; the mounter is single-threaded. */
+static NcmContentMetaKey g_list_keys[REGISTRY_LIST_PAGE_KEYS];
+static uint8_t g_list_meta[NCA_INSTALL_META_BYTES];
 
 static void setError(char* err, size_t err_cap, const char* format, ...) {
     if (!err || err_cap == 0u) {
@@ -131,6 +136,18 @@ static Result deleteApplicationRecord(uint64_t title_id) {
     const u64 input = title_id;
     return serviceDispatchIn(&g_app_manager,
                              NS_COMMAND_DELETE_APPLICATION_RECORD, input);
+}
+
+static bool metaKeyExistsOnStorage(NcmStorageId storage_id,
+                                   const NcmContentMetaKey* key) {
+    NcmContentMetaDatabase db;
+    if (R_FAILED(ncmOpenContentMetaDatabase(&db, storage_id))) {
+        return false;
+    }
+    bool present = false;
+    const Result rc = ncmContentMetaDatabaseHas(&db, &present, key);
+    ncmContentMetaDatabaseClose(&db);
+    return R_SUCCEEDED(rc) && present;
 }
 
 static Result deleteApplicationCompletely(uint64_t title_id) {
@@ -336,13 +353,23 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
         NcmStorageId_SdCard,
         NcmStorageId_BuiltInUser,
     };
+    /* Keep an idempotent re-register on the storage that already holds the
+     * title's meta; a new title still prefers SdCard then BuiltInUser. */
+    NcmStorageId ordered[2] = {storages[0], storages[1]};
+    const NcmContentMetaKey existing_key = applicationMetaKey(title_id);
+    if (metaKeyExistsOnStorage(storages[1], &existing_key) &&
+        !metaKeyExistsOnStorage(storages[0], &existing_key)) {
+        ordered[0] = storages[1];
+        ordered[1] = storages[0];
+    }
     char last_error[192] = "no NCM storage available";
-    for (size_t i = 0; i < sizeof(storages) / sizeof(storages[0]); i++) {
+    for (size_t i = 0; i < sizeof(ordered) / sizeof(ordered[0]); i++) {
+        const NcmStorageId storage_id = ordered[i];
         NcmSession session;
         Result open_rc = 0;
-        if (!ncmSessionOpen(&session, storages[i], &open_rc)) {
+        if (!ncmSessionOpen(&session, storage_id, &open_rc)) {
             setError(last_error, sizeof(last_error),
-                     "storage %u open failed: 0x%x", (unsigned)storages[i],
+                     "storage %u open failed: 0x%x", (unsigned)storage_id,
                      (unsigned)open_rc);
             continue;
         }
@@ -352,7 +379,7 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
                               attempt_error, sizeof(attempt_error))) {
             memset(out_info, 0, sizeof(*out_info));
             out_info->valid = true;
-            out_info->storage_id = (uint8_t)storages[i];
+            out_info->storage_id = (uint8_t)storage_id;
             for (size_t c = 0; c < NCA_COUNT; c++) {
                 memcpy(out_info->content_id[c], set->content_id[c], 16u);
             }
@@ -361,7 +388,7 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
         }
         ncmSessionClose(&session);
         snprintf(last_error, sizeof(last_error), "storage %u: %s",
-                 (unsigned)storages[i], attempt_error);
+                 (unsigned)storage_id, attempt_error);
     }
     setError(err, err_cap, "%s", last_error);
     return false;
@@ -376,6 +403,17 @@ bool registryRemoveTitle(uint64_t title_id,
     }
     Result ns_rc = deleteApplicationCompletely(title_id);
     const Result record_rc = deleteApplicationRecord(title_id);
+    if (R_FAILED(ns_rc) || R_FAILED(record_rc)) {
+        logLine("registry: NS delete 0x%016llx failed: completely=0x%x "
+                "record=0x%x",
+                (unsigned long long)title_id, (unsigned)ns_rc,
+                (unsigned)record_rc);
+    }
+    const Result invalidate_rc = invalidateApplicationControlData(title_id);
+    if (R_FAILED(invalidate_rc)) {
+        logLine("registry: invalidate after removal failed: 0x%x",
+                (unsigned)invalidate_rc);
+    }
 
     bool ncm_ok = !info || !info->valid;
     if (info && info->valid) {
@@ -412,6 +450,139 @@ bool registryRemoveTitle(uint64_t title_id,
         return false;
     }
     return true;
+}
+
+static void recordMounterCandidate(NcmContentMetaDatabase* db,
+                                   const NcmContentMetaKey* key,
+                                   uint8_t storage_id, uint64_t id_min,
+                                   uint64_t id_max, MounterTitleRecord* out,
+                                   size_t max, size_t* count) {
+    if (key->id < id_min || key->id >= id_max) {
+        return;
+    }
+    if (key->type != NcmContentMetaType_Application ||
+        key->install_type != NcmContentInstallType_Full ||
+        key->version != 0u) {
+        logLine("registry: 0x%016llx on storage %u is not a mounter title; "
+                "left untouched",
+                (unsigned long long)key->id, (unsigned)storage_id);
+        return;
+    }
+    u64 meta_size = 0;
+    memset(g_list_meta, 0, sizeof(g_list_meta));
+    const Result rc = ncmContentMetaDatabaseGet(db, key, &meta_size,
+                                                g_list_meta,
+                                                sizeof(g_list_meta));
+    if (R_FAILED(rc)) {
+        logLine("registry: 0x%016llx on storage %u: meta read failed "
+                "0x%x; left untouched",
+                (unsigned long long)key->id, (unsigned)storage_id,
+                (unsigned)rc);
+        return;
+    }
+    uint8_t content_ids[NCA_COUNT][16];
+    if (meta_size != (u64)NCA_INSTALL_META_BYTES ||
+        !ncaVerifyStoredInstallMeta(key->id, key->version, id_min, id_max,
+                                    g_list_meta, (size_t)meta_size,
+                                    content_ids)) {
+        logLine("registry: 0x%016llx on storage %u is not a mounter title; "
+                "left untouched",
+                (unsigned long long)key->id, (unsigned)storage_id);
+        return;
+    }
+    if (*count >= max) {
+        logLine("registry: title list full; 0x%016llx on storage %u ignored",
+                (unsigned long long)key->id, (unsigned)storage_id);
+        return;
+    }
+    MounterTitleRecord* record = &out[*count];
+    memset(record, 0, sizeof(*record));
+    record->title_id = key->id;
+    record->info.valid = true;
+    record->info.storage_id = storage_id;
+    memcpy(record->info.content_id, content_ids, sizeof(content_ids));
+    (*count)++;
+}
+
+/* The service's range/type filters are not trusted: every key is checked in
+ * code. Pagination narrows the lower bound because the IPC has no offset. */
+static void listMounterTitlesRange(NcmContentMetaDatabase* db,
+                                   uint8_t storage_id, uint64_t id_min,
+                                   uint64_t id_max, MounterTitleRecord* out,
+                                   size_t max, size_t* count) {
+    uint64_t cursor = id_min;
+    while (cursor < id_max) {
+        s32 total = 0;
+        s32 written = 0;
+        const Result rc = ncmContentMetaDatabaseList(
+            db, &total, &written, g_list_keys,
+            (s32)REGISTRY_LIST_PAGE_KEYS, NcmContentMetaType_Application, 0u,
+            cursor, id_max, NcmContentInstallType_Full);
+        if (R_FAILED(rc)) {
+            logLine("registry: list on storage %u failed: 0x%x; titles left "
+                    "untouched",
+                    (unsigned)storage_id, (unsigned)rc);
+            return;
+        }
+        if (written <= 0) {
+            break;
+        }
+        if (written > (s32)REGISTRY_LIST_PAGE_KEYS) {
+            written = (s32)REGISTRY_LIST_PAGE_KEYS;
+        }
+        uint64_t next_cursor = cursor;
+        for (s32 i = 0; i < written; i++) {
+            const NcmContentMetaKey* key = &g_list_keys[i];
+            if (key->id >= cursor && key->id < id_max) {
+                recordMounterCandidate(db, key, storage_id, id_min, id_max,
+                                       out, max, count);
+            }
+            if (key->id >= cursor && key->id + 1u > next_cursor) {
+                next_cursor = key->id + 1u;
+            }
+        }
+        if (next_cursor <= cursor) {
+            break;
+        }
+        cursor = next_cursor;
+        if (written < (s32)REGISTRY_LIST_PAGE_KEYS) {
+            break;
+        }
+    }
+}
+
+size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
+                                 MounterTitleRecord* out, size_t max) {
+    if (!out || max == 0u || id_min >= id_max) {
+        return 0;
+    }
+    if (!g_ncm_ready) {
+        logLine("registry: cannot list titles: NCM not initialized");
+        return 0;
+    }
+    static const NcmStorageId storages[2] = {
+        NcmStorageId_SdCard,
+        NcmStorageId_BuiltInUser,
+    };
+    size_t count = 0;
+    for (size_t s = 0; s < sizeof(storages) / sizeof(storages[0]); s++) {
+        const NcmStorageId storage_id = storages[s];
+        if (count >= max) {
+            break;
+        }
+        NcmContentMetaDatabase db;
+        const Result rc = ncmOpenContentMetaDatabase(&db, storage_id);
+        if (R_FAILED(rc)) {
+            logLine("registry: list: storage %u open failed: 0x%x; titles "
+                    "left untouched",
+                    (unsigned)storage_id, (unsigned)rc);
+            continue;
+        }
+        listMounterTitlesRange(&db, (uint8_t)storage_id, id_min, id_max, out,
+                               max, &count);
+        ncmContentMetaDatabaseClose(&db);
+    }
+    return count;
 }
 
 /* Diagnostic only: reads back the stored NCM content meta and asks NS for

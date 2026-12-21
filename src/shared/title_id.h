@@ -5,13 +5,14 @@
 #include <stddef.h>
 
 /*
- * Mounted titles take 0x0400F00000000000 + index * 0x1000 so every title id
- * is an application base id (low 12 bits clear) inside the Switch 2 range.
- * A forwarder's NPDM ACID must allow the chosen id; the mounter may re-base
- * the range on a donor whose ProgramIdMin/Max excludes the preferred base.
+ * Mounted titles take 0x0400F00000000000 + index * 0x2000 so every tile owns
+ * the slot [id, id + 0x2000): the application base id (low 13 bits clear),
+ * its update id id | 0x800, and its DLC base id id + 0x1000. A forwarder's
+ * NPDM ACID must allow the chosen id; the mounter may re-base the range on a
+ * donor whose ProgramIdMin/Max excludes the preferred base.
  */
 #define NRO_MOUNTER_TITLE_ID_BASE 0x0400F00000000000ull
-#define NRO_MOUNTER_TITLE_ID_STRIDE 0x1000ull
+#define NRO_MOUNTER_TITLE_ID_STRIDE 0x2000ull
 #define NRO_MOUNTER_TITLE_ID_COUNT 256u
 
 static inline uint64_t titleIdForIndex(uint64_t base, unsigned index) {

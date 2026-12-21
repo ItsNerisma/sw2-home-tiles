@@ -53,6 +53,14 @@ static uint32_t readLe32(const uint8_t* p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint64_t readLe64(const uint8_t* p) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8u; i++) {
+        value |= (uint64_t)p[i] << (8u * i);
+    }
+    return value;
+}
+
 static void writeLe16(uint8_t* p, uint16_t value) {
     p[0] = (uint8_t)(value & 0xFFu);
     p[1] = (uint8_t)((value >> 8) & 0xFFu);
@@ -527,6 +535,7 @@ static bool buildNacp(uint64_t title_id, const char* name, const char* author,
     out[0x3035u] = 2u; /* VideoCapture: On */
     writeLe64(out + 0x3038u, title_id);
     memcpy(out + 0x3060u, version_ptr, version_len);
+    /* DLC base id; stays inside the tile's 0x2000 slot (stride 0x2000). */
     writeLe64(out + 0x3070u, title_id + 0x1000u);
     writeLe64(out + 0x3078u, title_id);
     writeLe64(out + 0x3080u, 0x100000u);
@@ -779,6 +788,35 @@ void ncaTitleSetFree(NcaTitleSet* set) {
     }
 }
 
+/* Fixed bytes of the 0x60-byte install meta. Only the content ids and sizes
+ * vary per title; build and signature verification share this template so the
+ * stored layout cannot drift between them. */
+static void buildInstallMetaTemplate(uint8_t out[NCA_INSTALL_META_BYTES],
+                                     uint64_t title_id) {
+    memset(out, 0, NCA_INSTALL_META_BYTES);
+    writeLe16(out + 0x00u, 0x10u); /* extended_header_size */
+    writeLe16(out + 0x02u, (uint16_t)NCA_COUNT); /* Meta, Program, Control */
+    writeLe16(out + 0x04u, 0u); /* content_meta_count */
+    out[0x06u] = 0u; /* attributes */
+    out[0x07u] = 1u; /* platform: Switch 2 */
+    writeLe64(out + 0x08u, title_id | 0x800u); /* patch_id */
+    /* Required system/application versions at 0x10..0x17 stay zero. */
+    out[0x18u + 0x16u] = 0u; /* Meta content */
+    out[0x30u + 0x16u] = 1u; /* Program content */
+    out[0x48u + 0x16u] = 3u; /* Control content */
+}
+
+static bool installMetaByteIsContentField(size_t at) {
+    for (size_t i = 0; i < NCA_COUNT; i++) {
+        const size_t base = 0x18u + 0x18u * i;
+        if ((at >= base && at < base + 0x10u) ||
+            (at >= base + 0x10u && at < base + 0x15u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ncaBuildInstallMeta(const NcaTitleSet* set,
                          uint8_t out[NCA_INSTALL_META_BYTES]) {
     if (!set || !out || set->nca_size[NCA_INDEX_PROGRAM] == 0u ||
@@ -786,15 +824,7 @@ bool ncaBuildInstallMeta(const NcaTitleSet* set,
         set->nca_size[NCA_INDEX_META] == 0u) {
         return false;
     }
-    memset(out, 0, NCA_INSTALL_META_BYTES);
-
-    uint8_t* header = out;
-    writeLe16(header + 0x00u, readLe32(set->cnmt + 0x0Eu) & 0xFFFFu);
-    writeLe16(header + 0x02u, 3u); /* Meta + Program + Control */
-    writeLe16(header + 0x04u, 0u);
-    header[0x06u] = set->cnmt[0x14u];
-    header[0x07u] = set->cnmt[0x0Du]; /* stored header carries the platform */
-    memcpy(out + 0x08u, set->cnmt + 0x20u, 0x10u);
+    buildInstallMetaTemplate(out, readLe64(set->cnmt + 0x00u));
 
     /* The self meta content comes first, followed by the CNMT contents. */
     writeContentInfo(out + 0x18u, set->content_id[NCA_INDEX_META],
@@ -803,5 +833,27 @@ bool ncaBuildInstallMeta(const NcaTitleSet* set,
                      set->nca_size[NCA_INDEX_PROGRAM], 1u);
     writeContentInfo(out + 0x48u, set->content_id[NCA_INDEX_CONTROL],
                      set->nca_size[NCA_INDEX_CONTROL], 3u);
+    return true;
+}
+
+bool ncaVerifyStoredInstallMeta(uint64_t title_id, uint32_t version,
+                                uint64_t id_min, uint64_t id_max,
+                                const uint8_t* data, size_t size,
+                                uint8_t out_content_id[NCA_COUNT][16]) {
+    if (!data || !out_content_id || version != 0u ||
+        title_id < id_min || title_id >= id_max ||
+        size != NCA_INSTALL_META_BYTES) {
+        return false;
+    }
+    uint8_t expected[NCA_INSTALL_META_BYTES];
+    buildInstallMetaTemplate(expected, title_id);
+    for (size_t at = 0; at < NCA_INSTALL_META_BYTES; at++) {
+        if (!installMetaByteIsContentField(at) && data[at] != expected[at]) {
+            return false;
+        }
+    }
+    memcpy(out_content_id[NCA_INDEX_META], data + 0x18u, 16u);
+    memcpy(out_content_id[NCA_INDEX_PROGRAM], data + 0x30u, 16u);
+    memcpy(out_content_id[NCA_INDEX_CONTROL], data + 0x48u, 16u);
     return true;
 }

@@ -70,9 +70,9 @@ static void testSha256(void) {
 static void testNaming(void) {
     char hex[17];
     titleIdFormat(TITLE_ID_FROM_INDEX(3u), hex);
-    assert(strcmp(hex, "0400f00000003000") == 0);
+    assert(strcmp(hex, "0400f00000006000") == 0);
     uint64_t parsed = 0;
-    assert(titleIdParse16("0400F00000003000", 16u, &parsed));
+    assert(titleIdParse16("0400F00000006000", 16u, &parsed));
     assert(parsed == TITLE_ID_FROM_INDEX(3u));
 
     char path[NRO_MOUNTER_PATH_CAP];
@@ -80,14 +80,14 @@ static void testNaming(void) {
     assert(strcmp(path, "sdmc:/nro-mounter/0400f00000000000.nro") == 0);
     assert(nroFileNameToTitleId("0400f00000000000.nro", &parsed));
     assert(parsed == TITLE_ID_FROM_INDEX(0u));
-    assert(nroFileNameToTitleId("0400F0000000A000.NRO", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(0xAu));
+    assert(nroFileNameToTitleId("0400F00000002000.NRO", &parsed));
+    assert(parsed == TITLE_ID_FROM_INDEX(1u));
     assert(!nroFileNameToTitleId("foo.nro", &parsed));
     assert(!nroFileNameToTitleId("0400f00000000000.txt", &parsed));
     assert(nsoFileNameToTitleId("0400f00000000000.nso", &parsed));
     assert(parsed == TITLE_ID_FROM_INDEX(0u));
-    assert(nsoFileNameToTitleId("0400F0000000A000.NSO", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(0xAu));
+    assert(nsoFileNameToTitleId("0400F00000004000.NSO", &parsed));
+    assert(parsed == TITLE_ID_FROM_INDEX(2u));
     assert(!nsoFileNameToTitleId("0400f00000000000.nro", &parsed));
     assert(!nroFileNameToTitleId("0400f00000000000.nso", &parsed));
     assert(nroFileNameEndsWithNso("app.nso"));
@@ -658,7 +658,7 @@ static void testNcaBuild(void) {
     const size_t meta_pfs_size = (size_t)readLe64(meta_fs_header + 0x48u);
     parsePfs0(meta_pfs, meta_pfs_size, entries, 4u, &entry_count);
     assert(entry_count == 1u);
-    assert(strcmp(entries[0].name, "Application_0400f00000005000.cnmt") == 0);
+    assert(strcmp(entries[0].name, "Application_0400f0000000a000.cnmt") == 0);
     assert(entries[0].size == 0xC0u);
     assert(memcmp(entries[0].data, set.cnmt, 0xC0u) == 0);
     assert(readLe64(entries[0].data + 0x00u) == tid);
@@ -692,6 +692,51 @@ static void testNcaBuild(void) {
     assert(memcmp(install_meta + 0x48u, set.content_id[NCA_INDEX_CONTROL],
                   16u) == 0);
     assert(install_meta[0x5E] == 3u);
+
+    /* Stored-meta signature: the builder's output passes, and altering any
+     * structural byte, version or title-id range fails. */
+    const uint64_t adopt_min = NRO_MOUNTER_TITLE_ID_BASE;
+    const uint64_t adopt_max =
+        NRO_MOUNTER_TITLE_ID_BASE +
+        (uint64_t)NRO_MOUNTER_TITLE_ID_COUNT * NRO_MOUNTER_TITLE_ID_STRIDE;
+    uint8_t verified_ids[NCA_COUNT][16];
+    assert(ncaVerifyStoredInstallMeta(tid, 0u, adopt_min, adopt_max,
+                                      install_meta, sizeof(install_meta),
+                                      verified_ids));
+    assert(memcmp(verified_ids[NCA_INDEX_META],
+                  set.content_id[NCA_INDEX_META], 16u) == 0);
+    assert(memcmp(verified_ids[NCA_INDEX_PROGRAM],
+                  set.content_id[NCA_INDEX_PROGRAM], 16u) == 0);
+    assert(memcmp(verified_ids[NCA_INDEX_CONTROL],
+                  set.content_id[NCA_INDEX_CONTROL], 16u) == 0);
+    assert(!ncaVerifyStoredInstallMeta(tid, 1u, adopt_min, adopt_max,
+                                       install_meta, sizeof(install_meta),
+                                       verified_ids));
+    assert(!ncaVerifyStoredInstallMeta(tid, 0u, tid + 1u, adopt_max,
+                                       install_meta, sizeof(install_meta),
+                                       verified_ids));
+    assert(!ncaVerifyStoredInstallMeta(tid, 0u, adopt_min, tid,
+                                       install_meta, sizeof(install_meta),
+                                       verified_ids));
+    assert(!ncaVerifyStoredInstallMeta(tid, 0u, adopt_min, adopt_max,
+                                       install_meta,
+                                       sizeof(install_meta) - 1u,
+                                       verified_ids));
+    assert(!ncaVerifyStoredInstallMeta(TITLE_ID_FROM_INDEX(6u), 0u,
+                                       adopt_min, adopt_max, install_meta,
+                                       sizeof(install_meta), verified_ids));
+    for (size_t at = 0; at < NCA_INSTALL_META_BYTES; at++) {
+        const bool variable =
+            (at >= 0x18u && at < 0x2Du) ||
+            (at >= 0x30u && at < 0x45u) ||
+            (at >= 0x48u && at < 0x5Du);
+        uint8_t altered[NCA_INSTALL_META_BYTES];
+        memcpy(altered, install_meta, sizeof(altered));
+        altered[at] ^= 0x01u;
+        assert(ncaVerifyStoredInstallMeta(tid, 0u, adopt_min, adopt_max,
+                                          altered, sizeof(altered),
+                                          verified_ids) == variable);
+    }
 
     ncaTitleSetFree(&set);
     assert(set.nca[0] == NULL && set.nca[1] == NULL && set.nca[2] == NULL);
@@ -799,6 +844,9 @@ static void testDonorScan(const char* dir) {
     assert(donorScan(dir, &found));
     assert(strcmp(found.path, path) == 0);
     assert(donorAllowsTitleId(&found, TITLE_ID_FROM_INDEX(0u)));
+    assert(donorAllowsTitleId(&found, TITLE_ID_FROM_INDEX(1u)));
+    assert(!donorAllowsTitleId(&found,
+                               NRO_MOUNTER_TITLE_ID_BASE + 0x1000ull));
     assert(!donorAllowsTitleId(&found, host));
     assert(donorTitleBase(&found) == NRO_MOUNTER_TITLE_ID_BASE);
 

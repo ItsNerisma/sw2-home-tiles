@@ -38,7 +38,8 @@ bool donorWriteSd(const char* sd_root, const DonorNpdm* donor);
 bool donorAllowsTitleId(const DonorNpdm* donor, uint64_t title_id);
 
 /* First title-id base to try: the preferred mounter range when the donor
- * ACID covers it, otherwise the first 0x1000-aligned id in the ACID range. */
+ * ACID covers it, otherwise the first stride-aligned (0x2000) id in the ACID
+ * range. */
 uint64_t donorTitleBase(const DonorNpdm* donor);
 
 bool donorPatchForTitle(const DonorNpdm* donor, uint64_t title_id,

@@ -9,7 +9,6 @@
 
 #define SW2_APP_ID_MIN 0x0400000000010000ull
 #define SW2_APP_ID_MAX 0x04FFFFFFFFFFF000ull
-#define TITLE_ID_ALIGNMENT 0x1000ull
 
 static bool joinRoot(const char* root, const char* relative, char* out,
                      size_t cap) {
@@ -84,8 +83,9 @@ static bool readCandidate(const char* path, DonorNpdm* out) {
     const uint64_t high = info.program_id_max < SW2_APP_ID_MAX
                               ? info.program_id_max
                               : SW2_APP_ID_MAX;
-    const uint64_t aligned = (low + TITLE_ID_ALIGNMENT - 1u) &
-                             ~(TITLE_ID_ALIGNMENT - 1u);
+    const uint64_t aligned =
+        (low + NRO_MOUNTER_TITLE_ID_STRIDE - 1u) &
+        ~(NRO_MOUNTER_TITLE_ID_STRIDE - 1u);
     if (aligned > high) {
         goto cleanup;
     }
@@ -229,7 +229,7 @@ bool donorWriteSd(const char* sd_root, const DonorNpdm* donor) {
 bool donorAllowsTitleId(const DonorNpdm* donor, uint64_t title_id) {
     return donor && npdmTitleIdInRange(&donor->info, title_id) &&
            title_id != donor->info.host_program_id &&
-           (title_id & (TITLE_ID_ALIGNMENT - 1u)) == 0u;
+           (title_id & (NRO_MOUNTER_TITLE_ID_STRIDE - 1u)) == 0u;
 }
 
 uint64_t donorTitleBase(const DonorNpdm* donor) {
@@ -242,7 +242,8 @@ uint64_t donorTitleBase(const DonorNpdm* donor) {
     uint64_t low = donor->info.program_id_min > SW2_APP_ID_MIN
                        ? donor->info.program_id_min
                        : SW2_APP_ID_MIN;
-    low = (low + TITLE_ID_ALIGNMENT - 1u) & ~(TITLE_ID_ALIGNMENT - 1u);
+    low = (low + NRO_MOUNTER_TITLE_ID_STRIDE - 1u) &
+          ~(NRO_MOUNTER_TITLE_ID_STRIDE - 1u);
     const uint64_t high = donor->info.program_id_max < SW2_APP_ID_MAX
                               ? donor->info.program_id_max
                               : SW2_APP_ID_MAX;
@@ -250,10 +251,10 @@ uint64_t donorTitleBase(const DonorNpdm* donor) {
         return 0;
     }
     if (low == donor->info.host_program_id) {
-        if (low > high - TITLE_ID_ALIGNMENT) {
+        if (low > high - NRO_MOUNTER_TITLE_ID_STRIDE) {
             return 0;
         }
-        low += TITLE_ID_ALIGNMENT;
+        low += NRO_MOUNTER_TITLE_ID_STRIDE;
     }
     return low;
 }

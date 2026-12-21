@@ -50,3 +50,13 @@ void ncaTitleSetFree(NcaTitleSet* set);
  * Control. */
 bool ncaBuildInstallMeta(const NcaTitleSet* set,
                          uint8_t out[NCA_INSTALL_META_BYTES]);
+
+/* Checks that a stored NCM application meta is the exact 0x60-byte layout
+ * ncaBuildInstallMeta writes for title_id (fixed header and ContentInfo
+ * fields; only content ids and sizes may differ) and that version is 0 and
+ * title_id lies in [id_min, id_max). On success copies the Meta, Program and
+ * Control content ids indexed by NCA_INDEX_*. */
+bool ncaVerifyStoredInstallMeta(uint64_t title_id, uint32_t version,
+                                uint64_t id_min, uint64_t id_max,
+                                const uint8_t* data, size_t size,
+                                uint8_t out_content_id[NCA_COUNT][16]);

@@ -16,8 +16,10 @@
 #include <sys/stat.h>
 
 #define SYNC_NAME_BYTES 256u
+#define SYNC_TITLE_NAME_BYTES 0x200u
 #define SYNC_FALLBACK_NAME_BYTES 64u
 #define SYNC_ICON_BYTES NRO_MAX_ICON_BYTES
+#define SYNC_FILE_SIZE_UNKNOWN UINT64_MAX
 
 typedef struct {
     char name[SYNC_NAME_BYTES];
@@ -39,10 +41,12 @@ static DonorNpdm g_donor;
 static uint64_t g_title_base;
 static bool g_initialized;
 static MountedEntry g_entries[NRO_MOUNTER_TITLE_ID_COUNT];
+static MounterTitleRecord g_installed[NRO_MOUNTER_TITLE_ID_COUNT * 2u];
 static size_t g_entry_count;
 static CurrentFile g_current[NRO_MOUNTER_TITLE_ID_COUNT];
 static size_t g_current_count;
 static uint8_t g_icon_buffer[SYNC_ICON_BYTES];
+static bool g_shutting_down;
 
 static bool inSdCard(const char* path) {
     char full[NRO_MOUNTER_PATH_CAP + SYNC_NAME_BYTES];
@@ -189,20 +193,34 @@ static bool currentUsedTitleId(uint64_t title_id, size_t before_index) {
  * NRO name to match its program id; NSOs keep the name for stable title ids
  * and display fallbacks. */
 static void assignTitleIds(void) {
+    const uint64_t range_end =
+        g_title_base +
+        (uint64_t)NRO_MOUNTER_TITLE_ID_COUNT * NRO_MOUNTER_TITLE_ID_STRIDE;
     for (size_t i = 0; i < g_current_count; i++) {
         CurrentFile* current = &g_current[i];
         if (current->has_title_id) {
             continue;
         }
+        uint64_t parsed_id = 0;
         const bool has_preassigned =
             current->is_nso
-                ? nsoFileNameToTitleId(current->name, &current->title_id)
-                : nroFileNameToTitleId(current->name, &current->title_id);
-        if (has_preassigned) {
+                ? nsoFileNameToTitleId(current->name, &parsed_id)
+                : nroFileNameToTitleId(current->name, &parsed_id);
+        /* Pre-0x2000 names inside the mounter's range are treated as
+         * unnumbered so they get a fresh stride-aligned id and rename. */
+        const bool legacy_id =
+            has_preassigned && parsed_id >= g_title_base &&
+            parsed_id < range_end &&
+            (parsed_id % NRO_MOUNTER_TITLE_ID_STRIDE) != 0u;
+        if (has_preassigned && !legacy_id) {
+            current->title_id = parsed_id;
             current->has_title_id = false;
             logLine("sync: %s has a title id outside the donor range; skipped",
                     current->name);
             continue;
+        }
+        if (legacy_id) {
+            current->title_id = parsed_id;
         }
 
         bool assigned = false;
@@ -233,7 +251,12 @@ static void assignTitleIds(void) {
                         new_name);
                 continue;
             }
-            logLine("sync: %s -> %s", current->name, new_name);
+            if (legacy_id) {
+                logLine("sync: %s uses a pre-0x2000 title id; renamed to %s",
+                        current->name, new_name);
+            } else {
+                logLine("sync: %s -> %s", current->name, new_name);
+            }
             current->title_id = title_id;
             current->has_title_id = true;
             current->size = fileSizeAt(new_name);
@@ -302,9 +325,12 @@ static void reconcileRemovals(void) {
             continue;
         }
         const uint64_t title_id = entry->title_id;
-        if (entry->has_registration &&
-            !removeRegistration(title_id, entry)) {
-            continue;
+        if (entry->has_registration) {
+            logLine("sync: removing orphan 0x%016llx",
+                    (unsigned long long)title_id);
+            if (!removeRegistration(title_id, entry)) {
+                continue;
+            }
         }
         removeEntryAt(i - 1u);
         logLine("sync: title 0x%016llx disappeared",
@@ -312,10 +338,11 @@ static void reconcileRemovals(void) {
     }
 }
 
-static bool registerEntry(MountedEntry* entry, const CurrentFile* current) {
+static bool buildEntrySet(const MountedEntry* entry,
+                          const CurrentFile* current, NcaTitleSet* out_set,
+                          char out_name[SYNC_TITLE_NAME_BYTES]) {
     char full_path[NRO_MOUNTER_PATH_CAP + SYNC_NAME_BYTES];
-    if (!fullPathForName(current->name, full_path,
-                         sizeof(full_path))) {
+    if (!fullPathForName(current->name, full_path, sizeof(full_path))) {
         return false;
     }
 
@@ -339,7 +366,7 @@ static bool registerEntry(MountedEntry* entry, const CurrentFile* current) {
         input.version = "1.0.0";
     } else {
         if (!g_donor.info.has_ro_service) {
-            logLine("sync: donor lacks ro:1/ldr:ro; cannot mount NRO %s",
+            logLine("sync: donor lacks ldr:ro; cannot mount NRO %s",
                     current->name);
             return false;
         }
@@ -367,15 +394,69 @@ static bool registerEntry(MountedEntry* entry, const CurrentFile* current) {
     input.donor_code_info_len = NCA_CODE_INFO_BYTES;
     input.title_id = entry->title_id;
     input.name = name;
+    snprintf(out_name, SYNC_TITLE_NAME_BYTES, "%s", name);
 
-    NcaTitleSet set;
     char err[256];
-    const bool built = ncaBuildTitleSet(&input, &set, err, sizeof(err));
+    const bool built = ncaBuildTitleSet(&input, out_set, err, sizeof(err));
     free(nso_bytes);
     if (!built) {
         logLine("sync: NCA build for 0x%016llx failed: %s",
                 (unsigned long long)entry->title_id, err);
         return false;
+    }
+    return true;
+}
+
+static bool registrationMatchesSet(const RegisteredTitleInfo* registration,
+                                   const NcaTitleSet* set) {
+    if (!registration->valid) {
+        return false;
+    }
+    for (size_t i = 0; i < NCA_COUNT; i++) {
+        if (memcmp(registration->content_id[i], set->content_id[i], 16u) !=
+            0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Builds the NCA set for the current file, then either re-registers an
+ * identical set in place, or replaces a changed registration. An adopted
+ * entry with unknown size goes through here so its ids can be compared. */
+static bool rebuildEntry(MountedEntry* entry, const CurrentFile* current) {
+    NcaTitleSet set;
+    char name[SYNC_TITLE_NAME_BYTES];
+    if (!buildEntrySet(entry, current, &set, name)) {
+        return false;
+    }
+    char err[256];
+    if (entry->has_registration &&
+        registrationMatchesSet(&entry->registration, &set)) {
+        logLine("sync: 0x%016llx unchanged",
+                (unsigned long long)entry->title_id);
+        RegisteredTitleInfo registration;
+        const bool ok = registryRegisterTitle(entry->title_id, &set,
+                                              &registration, err,
+                                              sizeof(err));
+        ncaTitleSetFree(&set);
+        if (!ok) {
+            logLine("sync: registration of 0x%016llx failed: %s",
+                    (unsigned long long)entry->title_id, err);
+            return false;
+        }
+        entry->registration = registration;
+        entry->has_registration = true;
+        entry->file_size = current->size;
+        return true;
+    }
+    if (entry->has_registration) {
+        logLine("sync: replacing 0x%016llx (content changed)",
+                (unsigned long long)entry->title_id);
+        if (!removeRegistration(entry->title_id, entry)) {
+            ncaTitleSetFree(&set);
+            return false;
+        }
     }
     RegisteredTitleInfo registration;
     const bool ok = registryRegisterTitle(entry->title_id, &set,
@@ -388,6 +469,7 @@ static bool registerEntry(MountedEntry* entry, const CurrentFile* current) {
     }
     entry->registration = registration;
     entry->has_registration = true;
+    entry->file_size = current->size;
     logLine("sync: mounted 0x%016llx \"%s\" (storage %u)",
             (unsigned long long)entry->title_id, name,
             (unsigned)registration.storage_id);
@@ -400,17 +482,7 @@ static bool reconcileAdditions(void) {
         if (!current->has_title_id) {
             continue;
         }
-        size_t entry_index = 0;
-        MountedEntry* entry =
-            findEntry(current->title_id, &entry_index);
-        if (entry && entry->file_size != current->size &&
-            entry->has_registration) {
-            if (!removeRegistration(entry->title_id, entry)) {
-                continue;
-            }
-            logLine("sync: 0x%016llx changed; rebuilding",
-                    (unsigned long long)entry->title_id);
-        }
+        MountedEntry* entry = findEntry(current->title_id, NULL);
         if (!entry) {
             if (g_entry_count >= NRO_MOUNTER_TITLE_ID_COUNT) {
                 logLine("sync: too many mounted titles; %s ignored",
@@ -420,16 +492,68 @@ static bool reconcileAdditions(void) {
             entry = &g_entries[g_entry_count++];
             memset(entry, 0, sizeof(*entry));
             entry->title_id = current->title_id;
-            entry->file_size = current->size;
+            entry->file_size = SYNC_FILE_SIZE_UNKNOWN;
             entry->has_registration = false;
-        } else {
-            entry->file_size = current->size;
+            (void)rebuildEntry(entry, current);
+            continue;
         }
-        if (!entry->has_registration) {
-            (void)registerEntry(entry, current);
+        if (entry->has_registration && entry->file_size == current->size) {
+            continue;
         }
+        (void)rebuildEntry(entry, current);
     }
     return true;
+}
+
+void syncAdoptInstalled(void) {
+    if (!g_initialized || g_shutting_down) {
+        return;
+    }
+    const uint64_t id_min = g_title_base;
+    const uint64_t id_max =
+        g_title_base +
+        (uint64_t)NRO_MOUNTER_TITLE_ID_COUNT * NRO_MOUNTER_TITLE_ID_STRIDE;
+    const size_t capacity = sizeof(g_installed) / sizeof(g_installed[0]);
+    const size_t found =
+        registryListMounterTitles(id_min, id_max, g_installed, capacity);
+    for (size_t i = 0; i < found; i++) {
+        const MounterTitleRecord* record = &g_installed[i];
+        if (record->title_id < id_min || record->title_id >= id_max) {
+            logLine("sync: ignoring 0x%016llx outside the title range",
+                    (unsigned long long)record->title_id);
+            continue;
+        }
+        if (findEntry(record->title_id, NULL)) {
+            logLine("sync: removing duplicate 0x%016llx on storage %u",
+                    (unsigned long long)record->title_id,
+                    (unsigned)record->info.storage_id);
+            char err[256];
+            if (!registryRemoveTitle(record->title_id, &record->info, err,
+                                     sizeof(err))) {
+                logLine("sync: removal of duplicate 0x%016llx failed: %s",
+                        (unsigned long long)record->title_id, err);
+            } else {
+                logLine("sync: removed duplicate 0x%016llx on storage %u",
+                        (unsigned long long)record->title_id,
+                        (unsigned)record->info.storage_id);
+            }
+            continue;
+        }
+        if (g_entry_count >= NRO_MOUNTER_TITLE_ID_COUNT) {
+            logLine("sync: too many installed titles; 0x%016llx ignored",
+                    (unsigned long long)record->title_id);
+            continue;
+        }
+        MountedEntry* entry = &g_entries[g_entry_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->title_id = record->title_id;
+        entry->file_size = SYNC_FILE_SIZE_UNKNOWN;
+        entry->has_registration = true;
+        entry->registration = record->info;
+        logLine("sync: adopted 0x%016llx (storage %u)",
+                (unsigned long long)entry->title_id,
+                (unsigned)entry->registration.storage_id);
+    }
 }
 
 bool syncInitialize(const DonorNpdm* donor) {
@@ -444,12 +568,13 @@ bool syncInitialize(const DonorNpdm* donor) {
     }
     g_entry_count = 0;
     memset(g_entries, 0, sizeof(g_entries));
+    g_shutting_down = false;
     g_initialized = true;
     return true;
 }
 
 void syncPoll(void) {
-    if (!g_initialized) {
+    if (!g_initialized || g_shutting_down) {
         return;
     }
     static bool directory_error_logged;
@@ -464,6 +589,30 @@ void syncPoll(void) {
     assignTitleIds();
     reconcileRemovals();
     reconcileAdditions();
+}
+
+void syncUnmountAll(void) {
+    if (!g_initialized || g_shutting_down) {
+        return;
+    }
+    g_shutting_down = true;
+    const size_t initial = g_entry_count;
+    size_t unmounted = 0;
+    for (size_t i = g_entry_count; i > 0u; i--) {
+        MountedEntry* entry = &g_entries[i - 1u];
+        if (!entry->has_registration) {
+            removeEntryAt(i - 1u);
+            unmounted++;
+            continue;
+        }
+        if (!removeRegistration(entry->title_id, entry)) {
+            continue;
+        }
+        removeEntryAt(i - 1u);
+        unmounted++;
+    }
+    logLine("sync: shutdown unmounted %zu of %zu title(s)", unmounted,
+            initial);
 }
 
 size_t syncMountedCount(void) {

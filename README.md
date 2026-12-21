@@ -5,15 +5,19 @@ Switch 2. Each file gets an icon and a name in the menu. An NSO is embedded
 directly as the Program NCA's `main` and launched by the system like any
 application. An NRO uses a generic stub NSO (embedded in the generated Program
 NCA) that maps the target NRO into its own Application process through
-`ldr:ro` / `ro:1` and runs it.
+`ldr:ro` and runs it. The loader replaces the stock RO title with an NSO RO
+that serves `ldr:ro` and `ro:dmnt` and never registers `ro:1`; the stub
+requires `ldr:ro` for that reason.
 
 ## Status
 
 Both NSOs are implemented and build:
 
 - `build/mounter.nso`: loader child that scans the SD card, builds three
-  plaintext NCAs per `.nso` or `.nro` file, registers them through NCM/NS, and
-  intercepts application launches to patch their FS policy bit 63.
+  plaintext NCAs per `.nso` or `.nro` file, registers them through NCM/NS,
+  intercepts application launches to patch their FS policy bit 63, removes a
+  tile when its file leaves the directory, and unmounts every tile on a normal
+  console shutdown.
 - `build/stub.nso`: generic forwarder embedded in the Program NCA of NRO
   titles; it maps `/nro-mounter/<title-id>.nro` and calls its homebrew ABI
   entry point. NSO titles embed the NSO itself as `main` instead.
@@ -57,8 +61,11 @@ The mounter embeds `build/stub.nso` as a read-only blob at build time.
 - `/nro-mounter/*.nro`: NRO files mounted through the stub. A file with an
   arbitrary name is renamed to `<title-id>.nro`; an NSO is renamed to
   `<title-id>.nso`. A file already named with a 16-hex-digit title id in the
-  donor range keeps its name. NRO metadata and the icon come from the NRO ASET
-  section (NACP name/author/version and a 256x256 baseline JPEG icon).
+  donor range keeps its name. Files named with a pre-0x2000 id (inside the
+  mounter range but not aligned to 0x2000) are treated as unnumbered and
+  renamed to the first free title id; 16-hex names outside the range are
+  ignored. NRO metadata and the icon come from the NRO ASET section (NACP
+  name/author/version and a 256x256 baseline JPEG icon).
 - `/nro-mounter/donor.npdm`: optional fallback Switch 2 Application
   `main.npdm` used as the template for every forwarder. A fallback donor also
   needs a `codeinfo.bin` sibling (the 0x1A4-byte signed CodeVerificationData),
@@ -74,11 +81,13 @@ The mounter embeds `build/stub.nso` as a read-only blob at build time.
 
 A donor NPDM is accepted when its ACID has Application memory region, its
 ProgramIdMin/Max range covers the allocated title ids, and its SAC grants
-`fsp-srv`. NRO titles additionally need `ro:1` or `ldr:ro` in the donor SAC so
-the stub can map the NRO; without it, NRO files are skipped while NSO files
-still mount. Title ids are allocated from
-`0x0400F00000000000 + index * 0x1000`, re-based to the first aligned id in the
-donor ACID range when the preferred base is outside it.
+`fsp-srv`. NRO titles additionally need `ldr:ro` in the donor SAC so the stub
+can map the NRO; a donor that declares only `ro:1` is treated as lacking the
+service, so NRO files are skipped while NSO files still mount. Title ids are
+allocated from `0x0400F00000000000 + index * 0x2000`, re-based to the first
+stride-aligned id in the donor ACID range when the preferred base is outside
+it. Each tile owns `[id, id + 0x2000)`: the base id, its update id `id |
+0x800`, and its DLC base `id + 0x1000`.
 
 ## Runtime flow
 
@@ -105,19 +114,43 @@ donor ACID range when the preferred base is outside it.
 4. It writes each NCA through the NCM placeholder flow, sets and commits the
    NCM content meta, and pushes the NS application record
    (`PushApplicationRecord`, cmd 16 on IApplicationManagerInterface). The
-   SdCard storage is tried first, then BuiltInUser.
-5. A `pm:dmnt` hook intercepts application launches. When the program id is
+   SdCard storage is tried first, then BuiltInUser; an existing meta key is
+   kept on its current storage when re-registered.
+5. At startup, before the first directory scan, the mounter lists installed
+   Application metas in its title id range (including pre-0x2000 ids) on
+   SdCard then BuiltInUser and adopts only titles positively identified as
+   mounter-authored: version 0, `Full` install, and a stored 0x60-byte meta
+   whose fixed header, extended header and Meta/Program/Control ContentInfo
+   layout exactly match `ncaBuildInstallMeta` for that id. Unknown titles are
+   logged and left untouched; NCM list/read errors skip the title, and NS
+   records are never used as evidence for deletion. Adopted titles are
+   reconciled against the directory: unchanged NCAs re-register idempotently,
+   changed content replaces the old registration, orphans and cross-storage
+   duplicates are removed, and a same-id duplicate keeps the first storage.
+6. A `pm:dmnt` hook intercepts application launches. When the program id is
    one of the mounter's mounted titles, it sets bit 63 in that PID's FS policy
    mask through the FS-memory endpoint, then calls `StartProcess` for every
    launch.
-6. An NSO title starts directly as the Application process under the donor
+7. An NSO title starts directly as the Application process under the donor
    NPDM. An NRO title starts the stub, which reads its own program id, derives
-   `sdmc:/nro-mounter/<title-id>.nro`, maps the NRO with `ldr:ro` (or `ro:1`)
-   and enters it with a homebrew ABI config list (heap override, argv, applet
-   type, random seed, HOS version 23.0.1).
-7. Every 5 seconds the mounter rescans the directory: new files are mounted,
-   removed files are unmounted (`DeleteApplicationCompletely`, NCM record and
-   content cleanup), and changed file sizes trigger a rebuild.
+   `sdmc:/nro-mounter/<title-id>.nro`, maps the NRO with `ldr:ro` and enters it
+   with a homebrew ABI config list (heap override, argv, applet type, random
+   seed, HOS version 23.0.1). The list also carries the initialized `ldr:ro`
+   session as an `EntryType_OverrideService` entry, so the target resolves
+   `ldr:ro` through `smGetServiceOverride` without a service-manager lookup.
+8. Every 5 seconds the mounter rescans the directory: new files are mounted,
+   removed files are unmounted (NS records deleted, NCM meta and NCAs removed,
+   cached control data invalidated), and changed file sizes trigger a rebuild.
+   A rebuild first builds the new NCA set and compares its three content ids
+   with the existing registration: identical ids re-register in place; changed
+   content replaces the old registration. To keep a file on the card without
+   a tile, rename it so its name no longer ends in `.nro` or `.nso` (for
+   example `0400f00000000000.nro.disabled`); renaming it back remounts the
+   same title id.
+9. A `psc:m` power-management module receives PSC state requests. On
+   `ReadyShutdown` it unmounts every mounted title before acknowledging, so a
+   normal console shutdown leaves no tiles behind; sleep only acknowledges the
+   request and keeps the tiles mounted.
 
 ## Known limits
 
@@ -131,8 +164,20 @@ donor ACID range when the preferred base is outside it.
 - NCM/NS command ids, the PM FS-memory policy offsets and the FS runtime
   patch sites target firmware 23.0.1 exactly; the mounter refuses to patch
   any other FS text and needs console confirmation.
+- The unmount path and the PSC shutdown hook are not console-qualified yet.
+  PSC registration uses module id 706 with dependencies on NS and FS, and the
+  NS deletion commands are assumed identical to the registration commands. A
+  live Home Menu refresh after an unmount is also unverified; a reboot shows
+  the updated list.
 - The stub loads one NRO per launch and does not implement the homebrew
   `NextLoadPath` chain (so `envSetNextLoad` is unavailable inside the target).
+- The RO server binds one `ldr:ro` session per PID and refuses a second
+  `Initialize` on that session or a second session for the same PID. The stub
+  passes its already-initialized session as an override, so a target that calls
+  `ldrRoInitialize()` again fails; such NROs must use the override handle
+  directly. `ro:1` is never served, so `ro1Initialize()` also fails, and the
+  NSO RO's limited interface means kaiHEN HEN sessions, JIT commands and
+  plugins are not supported.
 - An NRO icon that is not a 256x256 baseline JPEG uses the built-in default
   icon instead of being converted.
 - NROs without a NACP name use the original filename stem for the first mount
