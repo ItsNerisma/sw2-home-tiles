@@ -141,8 +141,7 @@ bool npdmInspect(const uint8_t* data, size_t size, NpdmInfo* out) {
 
     const uint8_t* sac = data + aci_offset + sac_offset;
     info.has_fsp_srv = sacHasClientService(sac, sac_size, "fsp-srv");
-    info.has_ro_service = sacHasClientService(sac, sac_size, "ro:1") ||
-                          sacHasClientService(sac, sac_size, "ldr:ro");
+    info.has_ro_service = sacHasClientService(sac, sac_size, "ldr:ro");
 
     *out = info;
     return true;
@@ -170,8 +169,8 @@ bool npdmPatchProgramId(const uint8_t* data, size_t size, uint64_t title_id,
 }
 
 bool npdmIsDonorApplication(const NpdmInfo* info) {
-    /* The ro client service is only needed by the NRO stub, so pure NSO
-     * titles can use game donors that do not grant ro:1 or ldr:ro. */
+    /* The ldr:ro client service is only needed by the NRO stub, so pure NSO
+     * titles can use game donors that do not grant ldr:ro. */
     return info && info->is_switch2_layout &&
            info->memory_region == MEMORY_REGION_APPLICATION &&
            info->has_fsp_srv &&

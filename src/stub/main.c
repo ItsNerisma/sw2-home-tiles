@@ -3,9 +3,9 @@
  *
  * Derives its target NRO from the title id of its own patched NPDM
  * (/nro-mounter/<title-id>.nro), maps it into this Application process through
- * ldr:ro (or ro:1), and calls its homebrew ABI entry point. The mounter sets
- * FS policy bit 63 before StartProcess so the stub can open the SD card; the
- * NPDM donor supplies ldr:ro/fsp-srv.
+ * ldr:ro, and calls its homebrew ABI entry point. The mounter sets FS policy
+ * bit 63 before StartProcess so the stub can open the SD card; the NPDM donor
+ * supplies ldr:ro/fsp-srv.
  */
 #include "../shared/nro_path.h"
 #include "../shared/title_id.h"
@@ -32,8 +32,36 @@
 u32 __nx_applet_type = AppletType_Application;
 size_t __nx_heap_size = 0; /* auto-size to the memory this Application owns */
 
+/* The target NRO may already have sent NotifyRunning, and appletNotifyRunning
+ * aborts if AM rejects a second call. Override libounce's weak default (true). */
+bool __nx_applet_auto_notifyrunning = false;
+
+/* The target NRO opens its own applet proxy; keep applet uninitialized until
+ * __appExit. */
 void __appInit(void) {}
-void __appExit(void) {}
+
+/* An Application must send ISelfController Exit to AM before it dies. The NRO
+ * runtime skips this because it runs as a loader NRO (envIsNso() == false) and
+ * leaves that announcement to the loader. Open the applet proxy only here.
+ * If appletInitialize fails the env exit function is still svcExitProcess, so
+ * the process exits directly as before. */
+void __appExit(void) {
+    if (R_FAILED(smInitialize())) {
+        return;
+    }
+    const Result rc = appletInitialize();
+    if (R_FAILED(rc)) {
+        logLine("stub: appletInitialize failed rc=0x%x", (u32)rc);
+        logClose();
+        smExit();
+        return;
+    }
+    logLine("stub: exiting through AM");
+    /* AM stops this process next, so close the log before appletExit(). */
+    logClose();
+    appletExit();
+    smExit();
+}
 
 extern int nroCallEntry(const ConfigEntry* entries, u64 handle, u64 entry,
                         u64 stack_top);
@@ -132,29 +160,6 @@ static u8* allocateNroHeap(size_t* out_size) {
     return NULL;
 }
 
-static bool initLoaderRo(bool* use_ldr) {
-    if (R_SUCCEEDED(ldrRoInitialize())) {
-        *use_ldr = true;
-        return true;
-    }
-    if (R_SUCCEEDED(ro1Initialize())) {
-        *use_ldr = false;
-        return true;
-    }
-    return false;
-}
-
-static Result loadNroImage(bool use_ldr, u64* out_base, void* image,
-                           u32 image_size, void* bss, u32 bss_size) {
-    const u64 bss_address = bss_size > 0u ? (u64)(uintptr_t)bss : 0u;
-    if (use_ldr) {
-        return ldrRoLoadNro(out_base, (u64)(uintptr_t)image, image_size,
-                            bss_address, bss_size);
-    }
-    return ro1LoadNro(out_base, (u64)(uintptr_t)image, image_size,
-                      bss_address, bss_size);
-}
-
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -236,26 +241,32 @@ int main(void) {
         return 12;
     }
 
-    // Release the log sessions before handing this process to the target NRO.
-    logClose();
-    fsdevUnmountAll();
-    fsExit();
+    // The log stays open through ldr:ro setup so its failures reach the SD
+    // log; it is closed just before the target NRO runs.
+    logLine("stub: SD mounted, target %s", path);
 
-    bool use_ldr = true;
-    if (!initLoaderRo(&use_ldr)) {
-        stubLog("ldr:ro and ro:1 are unavailable");
+    rc = ldrRoInitialize();
+    if (R_FAILED(rc)) {
+        logLine("stub: ldr:ro unavailable (donor must declare ldr:ro) "
+                "rc=0x%x", (u32)rc);
         return 13;
     }
+    logLine("stub: ldr:ro initialized");
     u64 mapped = 0;
-    rc = loadNroImage(use_ldr, &mapped, image, layout.image_size, bss,
-                      layout.bss_size);
+    const u64 bss_address =
+        layout.bss_size > 0u ? (u64)(uintptr_t)bss : 0u;
+    rc = ldrRoLoadNro(&mapped, (u64)(uintptr_t)image, layout.image_size,
+                      bss_address, layout.bss_size);
     if (R_FAILED(rc) || mapped == 0u) {
-        stubLog("NRO mapping failed");
+        logLine("stub: NRO mapping failed rc=0x%x", (u32)rc);
         return 14;
     }
+    logLine("stub: NRO mapped at 0x%llx size=0x%x bss=0x%x",
+            (unsigned long long)mapped, layout.image_size,
+            layout.bss_size);
 
     snprintf(g_argv, sizeof(g_argv), "%s", path);
-    ConfigEntry entries[12];
+    ConfigEntry entries[16];
     size_t count = 0;
     entries[count++] = (ConfigEntry){
         .Key = EntryType_MainThreadHandle,
@@ -308,6 +319,30 @@ int main(void) {
         .Flags = 0,
         .Value = {STUB_HOS_VERSION, 0},
     };
+    // The target's libnx initializes its own sm: connection in __appInit.
+    // A second RegisterClient for this PID fails, so pass the stub's live sm:
+    // session as an override: libnx's smInitialize uses it directly and skips
+    // RegisterClient, and leaves the handle open on exit.
+    entries[count++] = (ConfigEntry){
+        .Key = EntryType_OverrideService,
+        .Flags = 0,
+        .Value = {
+            smServiceNameToU64(smEncodeName("sm:")),
+            (u64)smGetServiceSession()->session,
+        },
+    };
+    // The RO server binds one session per PID and refuses a second Initialize
+    // on that session, so the target gets this already-initialized session as
+    // an override instead of opening ldr:ro again. Both processes share the
+    // handle table; owning the original handle is the stub's job.
+    entries[count++] = (ConfigEntry){
+        .Key = EntryType_OverrideService,
+        .Flags = 0,
+        .Value = {
+            smServiceNameToU64(smEncodeName("ldr:ro")),
+            (u64)ldrRoGetServiceSession()->session,
+        },
+    };
     entries[count++] = (ConfigEntry){
         .Key = EntryType_EndOfList,
         .Flags = 0,
@@ -316,7 +351,16 @@ int main(void) {
 
     const u64 stack_top =
         ((u64)(uintptr_t)(stack + NRO_STACK_BYTES)) & ~0xFull;
+    logLine("stub: entering NRO at 0x%llx",
+            (unsigned long long)mapped);
+
+    fsdevUnmountAll();
+    fsExit();
+    logClose();
+
     const int result =
         nroCallEntry(entries, ~0ull, mapped, stack_top);
+    logLine("stub: NRO returned %d", result);
+    logClose();
     return result;
 }

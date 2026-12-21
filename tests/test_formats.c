@@ -343,11 +343,13 @@ static void testNpdm(void) {
                                       high, 0u, false, "ldr:ro");
     assert(npdmInspect(variant, variant_size, &info));
     assert(!npdmIsDonorApplication(&info));
+    /* The stub uses ldr:ro only; a donor granting just ro:1 is not enough. */
     variant_size = buildSyntheticNpdm(variant, sizeof(variant), host, low,
                                       high, 0u, true, "ro:1");
     assert(npdmInspect(variant, variant_size, &info));
+    assert(!info.has_ro_service);
     assert(npdmIsDonorApplication(&info));
-    /* Pure NSO mounting does not require ro:1 or ldr:ro. */
+    /* Pure NSO mounting does not require ldr:ro. */
     variant_size = buildSyntheticNpdm(variant, sizeof(variant), host, low,
                                       high, 0u, true, NULL);
     assert(npdmInspect(variant, variant_size, &info));

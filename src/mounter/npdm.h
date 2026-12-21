@@ -18,7 +18,7 @@ typedef struct {
     uint32_t memory_region; /* ACID Flags bits 2-5: 0 = Application. */
     bool is_switch2_layout; /* ACID body at acid+0x300 (RSA-3072 NPDM). */
     bool has_fsp_srv;       /* Client access to fsp-srv in the ACI0 SAC. */
-    bool has_ro_service;    /* Client access to ro:1 or ldr:ro in the SAC. */
+    bool has_ro_service;    /* Client access to ldr:ro in the SAC. */
 } NpdmInfo;
 
 /* Parses Switch 2 (ACID body at acid+0x300) and Switch 1 (acid+0x200)
