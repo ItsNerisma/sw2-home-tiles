@@ -789,10 +789,12 @@ static void testDonorScan(const char* dir) {
     assert(writeFileAt(path, code_info, sizeof(code_info)));
 
     DonorNpdm found;
-    assert(donorScan(dir, &found));
+    assert(donorLoadCached(dir, &found));
     assert(found.has_code_info);
     assert(memcmp(found.code_info, code_info, sizeof(code_info)) == 0);
     snprintf(path, sizeof(path), "%s/donor.npdm", sub);
+    assert(strcmp(found.path, path) == 0);
+    assert(donorScan(dir, &found));
     assert(strcmp(found.path, path) == 0);
     assert(donorAllowsTitleId(&found, TITLE_ID_FROM_INDEX(0u)));
     assert(!donorAllowsTitleId(&found, host));
@@ -800,6 +802,7 @@ static void testDonorScan(const char* dir) {
 
     /* Remove the explicit donor and use the SeedSwap host layout instead. */
     assert(remove(path) == 0);
+    assert(!donorLoadCached(dir, &found));
     snprintf(sub, sizeof(sub), "%s/switch", dir);
     assert(mkdir(sub, 0777) == 0);
     snprintf(sub, sizeof(sub), "%s/switch/seedswap", dir);
@@ -841,6 +844,7 @@ static void testDonorScan(const char* dir) {
     char empty[512];
     snprintf(empty, sizeof(empty), "%s-empty", dir);
     assert(mkdir(empty, 0777) == 0);
+    assert(!donorLoadCached(empty, &found));
     assert(!donorScan(empty, &found));
 
     printf("[PASS] donor scan\n");

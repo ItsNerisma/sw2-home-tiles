@@ -18,11 +18,16 @@ typedef struct {
     char path[DONOR_PATH_CAP];
 } DonorNpdm;
 
+/* Loads only the cached donor at <sd_root>/nro-mounter/donor.npdm (with its
+ * sibling codeinfo.bin). The runtime tries this first so later boots do not
+ * need the installed-donor scan or the ES/ticket setup. */
+bool donorLoadCached(const char* sd_root, DonorNpdm* out);
+
 /* Scans the SD layout for an Application NPDM that grants fsp-srv: explicit
  * /nro-mounter/donor.npdm, SeedSwap host folders and sw2-nro-forwarder
  * fallbacks. `sd_root` ends with ':' (sdmc:) or is a host directory used by
- * tests. The runtime first tries installed applications (installed_donor.h)
- * and uses this SD scan as a fallback. */
+ * tests. The runtime uses this after donorLoadCached() and an installed
+ * application scan both fail. */
 bool donorScan(const char* sd_root, DonorNpdm* out);
 
 /* Saves an installed donor to <sd_root>/nro-mounter/donor.npdm and

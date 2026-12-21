@@ -216,7 +216,13 @@ static bool registerHook(HookState* state) {
     if (!state->pm_ready || state->hook_active) {
         return state->hook_active;
     }
-    const Result rc = pmdmntHookToCreateApplicationProcess(&state->event);
+    Result rc = pmdmntHookToCreateApplicationProcess(&state->event);
+    if (R_FAILED(rc)) {
+        // A previous mounter killed without hookShutdown can leave pm:dmnt's
+        // application hook armed with a dead event (observed as 0x80f).
+        (void)pmdmntClearHook(2u);
+        rc = pmdmntHookToCreateApplicationProcess(&state->event);
+    }
     if (R_FAILED(rc)) {
         if (!state->register_error_logged) {
             logLine("hook: HookToCreateApplicationProcess failed: 0x%x",

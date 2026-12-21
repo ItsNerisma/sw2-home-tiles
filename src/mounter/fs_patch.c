@@ -1205,19 +1205,6 @@ bool fsPatchApply(Handle fs_process) {
     logLine("mounter: FS patch bypass @0x%llx: %08x (expected %08x)",
             (unsigned long long)bypass, (unsigned)bypass_word,
             (unsigned)FS_PATCH_BYPASS_EXPECTED);
-    {
-        static const u32 offs[] = {0xe924c, 0xe9250, 0xe9260, 0xe9264,
-                                   0xe9268, 0xe926c, 0xe9270, 0xe927c,
-                                   0xe9280, 0xe9284, 0xe9288, 0xe928c,
-                                   0xe9290, 0xe9294, 0xe9298, 0xe929c,
-                                   0xe92a0, 0xe92a4, 0xe92a8, 0xe92ac};
-        u32 w = 0;
-        for (unsigned k = 0; k < 20u; k++) {
-            if (R_SUCCEEDED(readWord(fs_process, base + offs[k], &w))) {
-                logLine("mounter: loop[%u] @0x%x = %08x", k, (unsigned)offs[k], (unsigned)w);
-            }
-        }
-    }
     logLine("mounter: FS patch keep @0x%llx: %08x (expected %08x)",
             (unsigned long long)keep, (unsigned)keep_word,
             (unsigned)FS_PATCH_KEEP_EXPECTED);

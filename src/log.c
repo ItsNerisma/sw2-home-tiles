@@ -11,14 +11,6 @@
 
 #define LOG_LINE_BYTES 512u
 #define LOG_ENTRY_BYTES 576u
-/* Mirrored tail of the log for the loader's ChildReport command, which reads
- * /loader-child.txt (max 0x800 bytes including the NUL). Used to read logs
- * when the WebFileManager HTTP endpoint is unavailable. */
-#define LOG_MIRROR_BYTES 1900u
-#define LOG_MIRROR_PATH "/loader-child.txt"
-
-static char g_mirror[LOG_MIRROR_BYTES + 1u];
-static size_t g_mirror_len;
 
 static atomic_flag g_logLock = ATOMIC_FLAG_INIT;
 static bool g_logReady;
@@ -30,6 +22,9 @@ static bool g_logClockOpen;
 static FsFileSystem g_logSd;
 static Service g_logTime;
 static Service g_logClock;
+static char g_logFilePath[FS_MAX_PATH];
+static bool g_logFileKnown;
+static s64 g_logFileSize;
 
 typedef struct {
     unsigned year;
@@ -95,9 +90,8 @@ static bool logOpenTimeLocked(void) {
 
     // A CivSwitchNativeLoader child sees an sm: proxy whose master is the FS
     // process. If that master cannot see a time service, a private sm: session
-    // registered under this process's own NPDM can still try both candidates
-    // when its NPDM declares one; the RO child donor declares neither. Ask the
-    // real sm: port directly.
+    // registered under this process's own NPDM still can (migration declares
+    // time:s); ask the real sm: port directly.
     Handle smHandle = INVALID_HANDLE;
     if (R_FAILED(svcConnectToNamedPort(&smHandle, "sm:"))) {
         return false;
@@ -191,77 +185,17 @@ static bool logEnsureDirectoryLocked(const char* path) {
     return true;
 }
 
-// Appends at the current file size instead of truncating: relaunching the NSO
-// on the same day keeps the earlier lines. The read-then-write pair is not
-// atomic across processes, so two NSO instances writing at once can overwrite
-// one line.
-static bool logAppendLocked(const char* path, const char* entry,
-                            size_t length) {
-    // Write alone only permits writes within the existing file size.
-    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
-    FsFile file;
-    Result rc = fsFsOpenFile(&g_logSd, path, mode, &file);
-    if (R_FAILED(rc)) {
-        rc = fsFsCreateFile(&g_logSd, path, 0, 0);
-        if (R_FAILED(rc)) {
-            return false;
-        }
-        rc = fsFsOpenFile(&g_logSd, path, mode, &file);
-        if (R_FAILED(rc)) {
-            return false;
-        }
-    }
-    s64 size = 0;
-    rc = fsFileGetSize(&file, &size);
-    if (R_SUCCEEDED(rc)) {
-        rc = fsFileWrite(&file, size, entry, length, FsWriteOption_Flush);
-    }
-    fsFileClose(&file);
-    if (R_FAILED(rc)) {
-        return false;
-    }
-    return R_SUCCEEDED(fsFsCommit(&g_logSd));
+static void logResetFileLocked(void) {
+    memset(g_logFilePath, 0, sizeof(g_logFilePath));
+    g_logFileKnown = false;
+    g_logFileSize = 0;
 }
 
-// Keep the tail of the log in a fixed buffer and rewrite it to /loader-child.txt
-// so the loader's ChildReport TCP command can return it. The file is capped by
-// the loader at 0x800 bytes, so only the most recent lines survive.
-static void logMirrorLocked(const char* entry, size_t length) {
-    if (length >= LOG_MIRROR_BYTES) {
-        entry += length - LOG_MIRROR_BYTES;
-        length = LOG_MIRROR_BYTES;
-    }
-    if (g_mirror_len + length > LOG_MIRROR_BYTES) {
-        const size_t drop = g_mirror_len + length - LOG_MIRROR_BYTES;
-        memmove(g_mirror, g_mirror + drop, g_mirror_len - drop);
-        g_mirror_len -= drop;
-    }
-    memcpy(g_mirror + g_mirror_len, entry, length);
-    g_mirror_len += length;
-    g_mirror[g_mirror_len] = '\0';
-
-    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
-    FsFile file;
-    Result rc = fsFsOpenFile(&g_logSd, LOG_MIRROR_PATH, mode, &file);
-    if (R_FAILED(rc)) {
-        rc = fsFsCreateFile(&g_logSd, LOG_MIRROR_PATH, 0, 0);
-        if (R_FAILED(rc)) {
-            return;
-        }
-        rc = fsFsOpenFile(&g_logSd, LOG_MIRROR_PATH, mode, &file);
-        if (R_FAILED(rc)) {
-            return;
-        }
-    }
-    (void)fsFileSetSize(&file, (s64)g_mirror_len);
-    rc = fsFileWrite(&file, 0, g_mirror, g_mirror_len,
-                     FsWriteOption_Flush);
-    fsFileClose(&file);
-    if (R_SUCCEEDED(rc)) {
-        (void)fsFsCommit(&g_logSd);
-    }
-}
-
+// Opens and closes the day file for each line so another process (for example
+// the web file manager) can read the log while this process runs. Directory
+// checks and the append offset are cached across lines; a failure drops the
+// cache so the next line reopens and rescans the file. The cached offset is
+// not atomic across processes, as before.
 static bool logWriteLocked(const LogDate* date, const char* entry,
                            size_t length) {
     // libounce sends the full FS_MAX_PATH buffer, including bytes after the NUL.
@@ -274,10 +208,55 @@ static bool logWriteLocked(const LogDate* date, const char* entry,
     if (pathLength <= 0 || (size_t)pathLength >= sizeof(path)) {
         return false;
     }
-    if (!logEnsureDirectoryLocked(base) || !logEnsureDirectoryLocked(logs)) {
+    if (strcmp(g_logFilePath, path) != 0) {
+        logResetFileLocked();
+        if (!logEnsureDirectoryLocked(base) ||
+            !logEnsureDirectoryLocked(logs)) {
+            return false;
+        }
+        (void)snprintf(g_logFilePath, sizeof(g_logFilePath), "%s", path);
+    }
+
+    // Write alone only permits writes within the existing file size.
+    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
+    FsFile file;
+    Result rc = fsFsOpenFile(&g_logSd, path, mode, &file);
+    if (R_FAILED(rc)) {
+        rc = fsFsCreateFile(&g_logSd, path, 0, 0);
+        if (R_FAILED(rc)) {
+            logResetFileLocked();
+            return false;
+        }
+        rc = fsFsOpenFile(&g_logSd, path, mode, &file);
+        if (R_FAILED(rc)) {
+            logResetFileLocked();
+            return false;
+        }
+        g_logFileKnown = false;
+    }
+    if (!g_logFileKnown) {
+        s64 size = 0;
+        rc = fsFileGetSize(&file, &size);
+        if (R_FAILED(rc) || size < 0) {
+            (void)fsFileClose(&file);
+            logResetFileLocked();
+            return false;
+        }
+        g_logFileSize = size;
+        g_logFileKnown = true;
+    }
+    rc = fsFileWrite(&file, g_logFileSize, entry, length,
+                     FsWriteOption_Flush);
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFsCommit(&g_logSd);
+    }
+    (void)fsFileClose(&file);
+    if (R_FAILED(rc)) {
+        logResetFileLocked();
         return false;
     }
-    return logAppendLocked(path, entry, length);
+    g_logFileSize += (s64)length;
+    return true;
 }
 
 void logInitialize(void) {
@@ -335,12 +314,12 @@ void logLine(const char* format, ...) {
         entryUsed = sizeof(entry) - 1u;
     }
     (void)logWriteLocked(&date, entry, entryUsed);
-    logMirrorLocked(entry, entryUsed);
     logUnlock();
 }
 
 void logClose(void) {
     logLock();
+    logResetFileLocked();
     if (g_logClockOpen) {
         serviceClose(&g_logClock);
         g_logClockOpen = false;

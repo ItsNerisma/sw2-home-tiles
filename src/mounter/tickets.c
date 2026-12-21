@@ -93,7 +93,6 @@ typedef struct {
 static _Alignas(0x1000) u8 g_record[TICKET_RECORD_BYTES];
 static _Alignas(0x1000) u8 g_slots[TICKET_READ_BYTES];
 static _Alignas(0x1000) u8 g_list_chunk[TICKET_LIST_READ_BYTES];
-static _Alignas(0x1000) FsSaveDataInfo g_save_info[16];
 static u8* g_list;
 static CachedTicket* g_cache;
 static u32 g_cache_count;
@@ -104,8 +103,6 @@ static bool g_store_loaded;
 static bool g_store_failed;
 static _Alignas(0x1000) FsDirectoryEntry g_dir_entries[4];
 static _Alignas(0x1000) u8 g_file_buf[LICENSE_FILE_MAX + 1u];
-static u32 g_save_info_logged;
-static bool g_save_info_started;
 
 static Result registerExternalKey(const FsRightsId* rights_id,
                                   const u8* record) {
@@ -139,36 +136,6 @@ static bool rightsMatchesProgram(const u8* rights_id, u64 program_id) {
     // Store tickets carry the sale rights suffix 0x800 on the title id.
     return rights_title_id == program_id ||
            rights_title_id == (program_id | 0x800ull);
-}
-
-static void logSystemSaves(void) {
-    FsSaveDataInfoReader reader;
-    Result rc = fsOpenSaveDataInfoReader(&reader, FsSaveDataSpaceId_All);
-    if (R_FAILED(rc)) {
-        logLine("mounter: save info reader unavailable: 0x%x", (unsigned)rc);
-        return;
-    }
-    for (u32 round = 0;
-         round < 16u && g_save_info_logged < 96u; round++) {
-        s64 count = 0;
-        rc = fsSaveDataInfoReaderRead(&reader, g_save_info, 16, &count);
-        if (R_FAILED(rc) || count <= 0) {
-            break;
-        }
-        for (s64 i = 0; i < count && g_save_info_logged < 96u; i++) {
-            const FsSaveDataInfo* info = &g_save_info[i];
-            logLine("mounter: save 0x%016llx id=0x%016llx type=%u space=%u "
-                    "size=%llu app=0x%016llx",
-                    (unsigned long long)info->system_save_data_id,
-                    (unsigned long long)info->save_data_id,
-                    (unsigned)info->save_data_type,
-                    (unsigned)info->save_data_space_id,
-                    (unsigned long long)info->size,
-                    (unsigned long long)info->application_id);
-            g_save_info_logged++;
-        }
-    }
-    fsSaveDataInfoReaderClose(&reader);
 }
 
 static bool readFileAt(FsFile* file, s64 offset, u8* out, size_t size) {
@@ -1279,10 +1246,6 @@ static void ensureStoreLoaded(void) {
 }
 
 bool ticketRegisterForProgram(u64 program_id) {
-    if (!g_save_info_started) {
-        g_save_info_started = true;
-        logSystemSaves();
-    }
     ensureStoreLoaded();
     if (!g_store_loaded) {
         logLine("mounter: ticket store unavailable for 0x%016llx",

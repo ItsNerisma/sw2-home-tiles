@@ -24,6 +24,10 @@ void __appExit(void) {}
 #define HOOK_WAIT_NS 1000000000ull
 #define SYNC_POLL_EVERY_LOOPS 5u
 
+static u64 elapsedMs(u64 from, u64 to) {
+    return armTicksToNs(to - from) / 1000000ull;
+}
+
 static void logDonor(const DonorNpdm* donor) {
     logLine("mounter: donor %s range 0x%016llx..0x%016llx host 0x%016llx",
             donor->path, (unsigned long long)donor->info.program_id_min,
@@ -32,10 +36,12 @@ static void logDonor(const DonorNpdm* donor) {
 }
 
 int main(void) {
+    const u64 t_start = armGetSystemTick();
     BootContext boot;
     if (!bootStart(&boot)) {
         return 1;
     }
+    const u64 t_boot = armGetSystemTick();
 
     const Handle fs_memory =
         boot.attach.hasFs ? boot.attach.fsMemory : INVALID_HANDLE;
@@ -53,13 +59,25 @@ int main(void) {
         bootStop(&boot);
         return 5;
     }
+    const u64 t_patch = armGetSystemTick();
 
     /* Static: the RO donor NPDM stack is 0x5000 bytes and a DonorNpdm local
      * alone is 0x43e8, which overflows before the handshake registers ro:1. */
     static DonorNpdm donor;
-    bool have_donor =
-        donorFindInstalled(fs_memory, boot.attach.fsProcess,
-                           boot.attach.fsConfig, &donor);
+    /* donorWriteSd() saves every extracted donor next to codeinfo.bin; reuse
+     * it before touching ES/tickets/CodeFS again. */
+    bool have_donor = donorLoadCached("sdmc:", &donor);
+    if (have_donor && !donor.has_code_info) {
+        logLine("mounter: cached SD donor has no signed code_info; "
+                "ignoring it");
+        have_donor = false;
+    }
+    if (have_donor) {
+        logLine("mounter: donor loaded from SD cache");
+    } else {
+        have_donor = donorFindInstalled(fs_memory, boot.attach.fsProcess,
+                                        boot.attach.fsConfig, &donor);
+    }
     if (!have_donor) {
         logLine("mounter: trying donor main.npdm on SD");
         have_donor = donorScan("sdmc:", &donor);
@@ -80,6 +98,7 @@ int main(void) {
         !donorWriteSd("sdmc:", &donor)) {
         logLine("mounter: could not save donor.npdm to SD");
     }
+    const u64 t_donor = armGetSystemTick();
 
     if (!syncInitialize(&donor)) {
         logLine("mounter: donor ACID has no usable title id range");
@@ -91,25 +110,27 @@ int main(void) {
         bootStop(&boot);
         return 4;
     }
+    const u64 t_init = armGetSystemTick();
 
     logLine("mounter: SD mounted, scanning %s", NRO_MOUNTER_DIR);
     syncPoll();
     const size_t mounted = syncMountedCount();
     logLine("mounter: %zu title(s) registered", mounted);
-    for (size_t i = 0; i < mounted; i++) {
-        uint64_t title_id = 0;
-        uint8_t storage_id = 0;
-        if (syncMountedInfo(i, &title_id, &storage_id)) {
-            registryProbeTitle(title_id, storage_id);
-        }
-    }
-    if (donor.info.host_program_id != 0u) {
-        registryProbeTitle(donor.info.host_program_id, 4u);
-    }
+    const u64 t_sync = armGetSystemTick();
 
     HookState hook;
     const bool hook_ready =
         hookInitialize(&hook, fs_memory, boot.attach.fsConfig);
+    const u64 t_hook = armGetSystemTick();
+    logLine("mounter: startup timing boot=%llums patch=%llums donor=%llums "
+            "init=%llums sync=%llums hook=%llums total=%llums",
+            (unsigned long long)elapsedMs(t_start, t_boot),
+            (unsigned long long)elapsedMs(t_boot, t_patch),
+            (unsigned long long)elapsedMs(t_patch, t_donor),
+            (unsigned long long)elapsedMs(t_donor, t_init),
+            (unsigned long long)elapsedMs(t_init, t_sync),
+            (unsigned long long)elapsedMs(t_sync, t_hook),
+            (unsigned long long)elapsedMs(t_start, t_hook));
     if (!hook_ready) {
         logLine("mounter: PM hook unavailable; sync still runs");
         for (;;) {

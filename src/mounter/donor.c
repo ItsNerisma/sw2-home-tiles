@@ -165,6 +165,15 @@ static bool scanHosts(const char* root, const char* relative, DonorNpdm* out) {
     return false;
 }
 
+bool donorLoadCached(const char* sd_root, DonorNpdm* out) {
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
+    return tryPath(root, "/nro-mounter/donor.npdm", out);
+}
+
 bool donorScan(const char* sd_root, DonorNpdm* out) {
     if (!out) {
         return false;
