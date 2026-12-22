@@ -225,7 +225,8 @@ entry while they are installed.
    It then reloads `ids.txt` if its size or mtime changed, scans `/switch`,
    assigns title ids, reads the hidden markers, flushes `ids.txt`, and removes
    and adds titles. A new or moved association whose write fails is not mounted
-   until a later poll persists it. Each file gets a title id by these rules: a
+   until a later poll persists it. Each poll refreshes the Home Menu once,
+   after all of its registrations and removals, rather than after every tile. Each file gets a title id by these rules: a
    path already bound in `ids.txt` keeps its id; otherwise an association with
    the same identity whose id no other current file uses is moved to the new
    path; otherwise the first free index allowed by the donor and not held by an

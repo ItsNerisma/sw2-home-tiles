@@ -173,6 +173,19 @@ static Result invalidateApplicationControlData(uint64_t title_id) {
         NS_COMMAND_INVALIDATE_APPLICATION_CONTROL_DATA, input);
 }
 
+void registryRefreshMenu(const uint64_t* title_ids, size_t count) {
+    if (!g_app_manager_ready || !title_ids) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const Result rc = invalidateApplicationControlData(title_ids[i]);
+        if (R_FAILED(rc)) {
+            logLine("registry: menu refresh of 0x%016llx failed: 0x%x",
+                    (unsigned long long)title_ids[i], (unsigned)rc);
+        }
+    }
+}
+
 typedef struct {
     NcmContentStorage content_storage;
     NcmContentMetaDatabase meta_database;
@@ -330,12 +343,6 @@ static bool registerOnStorage(NcmSession* session, uint64_t title_id,
         rollbackContents(session, set, created);
         return false;
     }
-    /* A stale cached icon/name would outlive the record replacement. */
-    const Result invalidate_rc = invalidateApplicationControlData(title_id);
-    if (R_FAILED(invalidate_rc)) {
-        logLine("registry: invalidate control data failed: 0x%x",
-                (unsigned)invalidate_rc);
-    }
     logLine("registry: 0x%016llx contents %llums, meta %llums, NS %llums",
             (unsigned long long)title_id,
             (unsigned long long)elapsedMs(t_start, t_contents),
@@ -449,12 +456,6 @@ bool registryRemoveTitle(uint64_t title_id,
                 (unsigned long long)title_id, (unsigned)ns_rc,
                 (unsigned)record_rc);
     }
-    const Result invalidate_rc = invalidateApplicationControlData(title_id);
-    if (R_FAILED(invalidate_rc)) {
-        logLine("registry: invalidate after removal failed: 0x%x",
-                (unsigned)invalidate_rc);
-    }
-
     bool ncm_ok = !info || !info->valid;
     if (info && info->valid) {
         NcmSession session;

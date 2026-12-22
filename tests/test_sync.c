@@ -44,6 +44,9 @@ static long g_next_mtime = 1700000000;
 static uint64_t g_now_ms;
 static bool g_register_fails;
 static size_t g_register_attempts;
+static size_t g_refresh_calls;
+static size_t g_refresh_last_count;
+static uint64_t g_refresh_last_ids[64];
 
 bool registryInitialize(void) {
     return true;
@@ -122,9 +125,20 @@ bool registryRemoveTitle(uint64_t title_id,
     return true;
 }
 
+void registryRefreshMenu(const uint64_t* title_ids, size_t count) {
+    g_refresh_calls++;
+    g_refresh_last_count = count;
+    assert(count <= 64u);
+    for (size_t i = 0; i < count && title_ids; i++) {
+        g_refresh_last_ids[i] = title_ids[i];
+    }
+}
+
 static void resetMocks(void) {
     g_register_fails = false;
     g_register_attempts = 0u;
+    g_refresh_calls = 0u;
+    g_refresh_last_count = 0u;
     g_register_count = 0u;
     g_remove_count = 0u;
     g_installed_record_count = 0u;
@@ -963,6 +977,32 @@ static void testSettlingPollDelay(void) {
     printf("[PASS] quick polls while a file settles are bounded\n");
 }
 
+static void testMenuRefreshBatched(void) {
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
+    assert(syncInitialize(&g_donor));
+
+    /* Two tiles mount in one poll: the menu is refreshed once, for both. */
+    pollOnce();
+    assert(g_register_count == 2u);
+    assert(g_refresh_calls == 1u);
+    assert(g_refresh_last_count == 2u);
+
+    /* A poll that changes nothing does not touch the menu. */
+    pollOnce();
+    assert(g_refresh_calls == 1u);
+
+    /* A removal refreshes once, for the removed id alone. */
+    removeFs("/switch/apps/alpha.nro");
+    pollOnce();
+    assert(g_remove_count == 1u);
+    assert(g_refresh_calls == 2u);
+    assert(g_refresh_last_count == 1u);
+    assert(g_refresh_last_ids[0] == TITLE_ID_FROM_INDEX(0u));
+    printf("[PASS] menu refreshed once per poll, only when tiles change\n");
+}
+
 static void testUnreadableFolder(void) {
     resetFixture();
     makeDirFs("/switch/locked");
@@ -1195,6 +1235,7 @@ int main(void) {
     testFailedMountBacksOff();
     testUpdatedNroKeepsTile();
     testSettlingPollDelay();
+    testMenuRefreshBatched();
     testUnreadableFolder();
     testIdsUnreadableAtStartup();
     testIdsUntrustedKeepsAssociations();

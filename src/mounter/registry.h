@@ -54,6 +54,11 @@ bool registryRemoveTitle(uint64_t title_id,
                          const RegisteredTitleInfo* info, char* err,
                          size_t err_cap);
 
+/* Asks NS to re-read the control data of each listed title. Call once, after
+ * a poll's registrations and removals, so the Home Menu refreshes a single
+ * time instead of after every title. */
+void registryRefreshMenu(const uint64_t* title_ids, size_t count);
+
 typedef enum {
     REGISTRY_TITLE_INSTALLED = 0,
     REGISTRY_TITLE_DELETED, /* meta or a content is gone */

@@ -82,6 +82,25 @@ static uint64_t currentTick(void) {
 #endif
 }
 
+/* Title ids whose tile changed during the current poll. Registration pushes
+ * the NS record (qlaunch sees the tile); the control-data cache is refreshed
+ * once from here at the end of the poll, so the menu redraws a single time. */
+static uint64_t g_menu_dirty_ids[MOUNTER_TITLE_ID_COUNT];
+static size_t g_menu_dirty_count;
+
+static void markMenuDirty(uint64_t title_id) {
+    for (size_t i = 0; i < g_menu_dirty_count; i++) {
+        if (g_menu_dirty_ids[i] == title_id) {
+            return;
+        }
+    }
+    const size_t capacity =
+        sizeof(g_menu_dirty_ids) / sizeof(g_menu_dirty_ids[0]);
+    if (g_menu_dirty_count < capacity) {
+        g_menu_dirty_ids[g_menu_dirty_count++] = title_id;
+    }
+}
+
 static bool titleIdIsMountable(uint64_t title_id) {
     return titleIdIndexFor(g_title_base, title_id) >= 0 &&
            donorAllowsTitleId(&g_donor, title_id);
@@ -138,6 +157,7 @@ static bool removeRegistration(uint64_t title_id, MountedEntry* entry) {
         return false;
     }
     entry->has_registration = false;
+    markMenuDirty(title_id);
     logLine("sync: removed 0x%016llx", (unsigned long long)title_id);
     return true;
 }
@@ -279,6 +299,7 @@ static void rememberRegistration(MountedEntry* entry,
     entry->registered_here = true;
     entry->needs_repair = false;
     rememberFileStat(entry, current);
+    markMenuDirty(entry->title_id);
 }
 
 /* Builds the NCA set for the current file. An identical set registered by this
@@ -517,6 +538,7 @@ bool syncInitialize(const DonorNpdm* donor) {
     g_adoption_problem_logged = false;
     g_shutting_down = false;
     g_settling_polls = 0u;
+    g_menu_dirty_count = 0u;
     if (!titlesInitialize(&g_donor, g_title_base)) {
         return false;
     }
@@ -551,11 +573,15 @@ void syncPoll(uint64_t now_ms) {
      * association is mounted only after it reached ids.txt. If an external
      * ids.txt edit drops an unpersisted association on reload, that entry was
      * never registered in NCM, so there is nothing to clean up. */
+    g_menu_dirty_count = 0u;
     hideDeletedTitles();
     titlesPoll(g_protected_ids, !g_new_ids_disabled);
     (void)titlesFlush();
     reconcileRemovals();
     reconcileAdditions(now_ms);
+    if (g_menu_dirty_count > 0u) {
+        registryRefreshMenu(g_menu_dirty_ids, g_menu_dirty_count);
+    }
     if (!titlesHasUnsettledFiles()) {
         g_settling_polls = 0u;
     } else if (g_settling_polls <= SYNC_SETTLING_POLL_MAX) {
