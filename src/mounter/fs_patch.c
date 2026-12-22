@@ -1,7 +1,7 @@
 #include "fs_patch.h"
 
 #include "fs_patch_code.h"
-#include "log.h"
+#include "sw2log.h"
 
 #include <string.h>
 #include <switch/kernel/virtmem.h>

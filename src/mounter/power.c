@@ -1,6 +1,6 @@
 #include "power.h"
 
-#include "log.h"
+#include "sw2log.h"
 
 #include <switch.h>
 #include <switch/services/psc.h>
@@ -77,4 +77,22 @@ bool powerPoll(void (*on_shutdown)(void)) {
         handled = true;
     }
     return handled;
+}
+
+bool powerWait(void (*on_shutdown)(void), uint64_t timeout_ns) {
+    if (!g_ready) {
+        svcSleepThread((s64)timeout_ns);
+        return false;
+    }
+    const Result rc = eventWait(&g_module.event, timeout_ns);
+    if (R_SUCCEEDED(rc)) {
+        handleRequest(on_shutdown);
+        (void)powerPoll(on_shutdown);
+        return true;
+    }
+    if (rc != KERNELRESULT(TimedOut)) {
+        /* The wait returned at once; sleep so the caller's loop cannot spin. */
+        svcSleepThread((s64)timeout_ns);
+    }
+    return false;
 }

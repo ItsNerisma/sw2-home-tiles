@@ -4,7 +4,7 @@
  */
 #include "hook.h"
 
-#include "log.h"
+#include "sw2log.h"
 #include "sync.h"
 
 #include <string.h>
@@ -24,6 +24,9 @@
 #define POLICY_FULL_PERMISSION_BIT 0x8000000000000000ull
 #define POLICY_SCAN_ATTEMPTS 50u
 #define POLICY_SCAN_WAIT_NS 20000000ull
+#define HOOK_THREAD_STACK_BYTES 0x8000u
+/* Also the pause between two attempts when PM refuses the hook. */
+#define HOOK_THREAD_WAIT_NS 1000000000ull
 
 _Static_assert(POLICY_HINT_BLOCK_OFFSET % POLICY_BLOCK_BYTES == 0u,
                "the policy hint block must be 0x4000-aligned");
@@ -330,6 +333,49 @@ void hookPoll(HookState* state, u64 timeout_ns) {
     eventClose(&state->event);
     state->hook_active = false;
     (void)pmdmntClearHook(2u);
+}
+
+static void hookThreadMain(void* argument) {
+    HookState* state = argument;
+    for (;;) {
+        hookPoll(state, HOOK_THREAD_WAIT_NS);
+    }
+}
+
+bool hookStartThread(HookState* state) {
+    if (!state || !state->pm_ready) {
+        return false;
+    }
+    /* Arm before the caller mounts its first tile. A refusal is not final:
+     * the thread keeps trying. */
+    (void)registerHook(state);
+
+    /* PM holds every launched application until this thread resumes it, so it
+     * should run ahead of the mounting thread. The donor NPDM may not allow a
+     * higher priority; the same one still works. */
+    s32 priority = 0;
+    Result rc = svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+    if (R_FAILED(rc)) {
+        logLine("hook: GetThreadPriority failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    rc = threadCreate(&state->thread, hookThreadMain, state, NULL,
+                      HOOK_THREAD_STACK_BYTES, priority - 1, -2);
+    if (R_FAILED(rc)) {
+        rc = threadCreate(&state->thread, hookThreadMain, state, NULL,
+                          HOOK_THREAD_STACK_BYTES, priority, -2);
+    }
+    if (R_FAILED(rc)) {
+        logLine("hook: threadCreate failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    rc = threadStart(&state->thread);
+    if (R_FAILED(rc)) {
+        logLine("hook: threadStart failed: 0x%x", (unsigned)rc);
+        threadClose(&state->thread);
+        return false;
+    }
+    return true;
 }
 
 void hookShutdown(HookState* state) {

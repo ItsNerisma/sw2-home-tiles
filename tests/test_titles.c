@@ -12,44 +12,15 @@
 #include "shared/title_files.h"
 #include "shared/title_id.h"
 
-static TitleEntryResult parseEntry(const char* line, char* out_path) {
-    return titleEntryParseLine(line, strlen(line), out_path);
-}
-
-static void testTitleEntryParser(void) {
-    char path[NRO_TITLE_PATH_MAX];
-    assert(parseEntry("# /switch/apps/commented.nro", path) == TITLE_LINE_SKIP);
-    assert(parseEntry("   # indented comment", path) == TITLE_LINE_SKIP);
-    assert(parseEntry("", path) == TITLE_LINE_SKIP);
-    assert(parseEntry(" \t \r", path) == TITLE_LINE_SKIP);
-
-    assert(parseEntry("/switch/webfile/webfile.nro", path) == TITLE_LINE_OK);
-    assert(strcmp(path, "/switch/webfile/webfile.nro") == 0);
-
-    assert(parseEntry("  /switch/apps/App.NRO \t\r", path) == TITLE_LINE_OK);
-    assert(strcmp(path, "/switch/apps/App.NRO") == 0);
-
-    assert(parseEntry("/switch/apps/App.nSo", path) == TITLE_LINE_OK);
-    assert(strcmp(path, "/switch/apps/App.nSo") == 0);
-
-    assert(parseEntry("/switch/apps/readme.txt", path) ==
-           TITLE_LINE_EXTENSION);
-    assert(parseEntry("app.nro", path) == TITLE_LINE_RELATIVE);
-    assert(parseEntry("/switch/apps/bad\tname.nro", path) == TITLE_LINE_TAB);
-
-    char long_path[NRO_TITLE_PATH_MAX + 32];
-    long_path[0] = '/';
-    memset(long_path + 1, 'a', NRO_TITLE_PATH_MAX + 16);
-    memcpy(long_path + 1 + NRO_TITLE_PATH_MAX + 16, ".nro", 5);
-    assert(parseEntry(long_path, path) == TITLE_LINE_TOO_LONG);
-
-    char long_tab[NRO_TITLE_PATH_MAX + 8];
-    long_tab[0] = '/';
-    memset(long_tab + 1, 'b', sizeof(long_tab) - 6);
-    long_tab[2] = '\t';
-    memcpy(long_tab + sizeof(long_tab) - 5, ".nro", 5);
-    assert(parseEntry(long_tab, path) == TITLE_LINE_TAB);
-    printf("[PASS] titles.txt line parser\n");
+static void testNsoName(void) {
+    char name[NRO_TITLE_PATH_MAX];
+    assert(titlePathNsoName("/switch/app.nso", name));
+    assert(strcmp(name, "app") == 0);
+    assert(titlePathNsoName("/switch/webfile/homebrew.nso", name));
+    assert(strcmp(name, "webfile") == 0);
+    assert(titlePathNsoName("/switch/tool/MAIN.nso", name));
+    assert(strcmp(name, "tool") == 0);
+    printf("[PASS] NSO display name\n");
 }
 
 static void testIdsRoundTrip(void) {
@@ -146,7 +117,7 @@ static void testIdLookup(const char* dir) {
     snprintf(missing, sizeof(missing), "%s/absent.txt", dir);
     assert(titleIdLookupPathInFile(missing, TITLE_ID_FROM_INDEX(0u),
                                    path) == TITLE_ID_LOOKUP_UNREADABLE);
-    printf("[PASS] shared stub path lookup\n");
+    printf("[PASS] shared NRO host path lookup\n");
 }
 
 
@@ -245,9 +216,9 @@ static void testIdLookupFallback(const char* dir) {
 }
 
 int main(void) {
-    char directory[] = "/tmp/nro-mounter-titles-XXXXXX";
+    char directory[] = "/tmp/home-tiles-titles-XXXXXX";
     assert(mkdtemp(directory) != NULL);
-    testTitleEntryParser();
+    testNsoName();
     testIdsRoundTrip();
     testIdLookup(directory);
     testReadLineErrors(directory);

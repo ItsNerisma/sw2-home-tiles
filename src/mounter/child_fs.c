@@ -14,7 +14,7 @@
  */
 
 #include "child_fs.h"
-#include "log.h"
+#include "sw2log.h"
 
 #include <stdbool.h>
 #include <stdint.h>

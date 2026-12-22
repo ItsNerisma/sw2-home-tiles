@@ -19,6 +19,7 @@ typedef struct {
     bool is_switch2_layout; /* ACID body at acid+0x300 (RSA-3072 NPDM). */
     bool has_fsp_srv;       /* Client access to fsp-srv in the ACI0 SAC. */
     bool has_ro_service;    /* Client access to ldr:ro in the SAC. */
+    bool has_bsd_service;   /* Client access to bsd:u or bsd:s. */
 } NpdmInfo;
 
 /* Parses Switch 2 (ACID body at acid+0x300) and Switch 1 (acid+0x200)
@@ -28,7 +29,7 @@ bool npdmInspect(const uint8_t* data, size_t size, NpdmInfo* out);
 bool npdmTitleIdInRange(const NpdmInfo* info, uint64_t title_id);
 
 /* True for an Application memory-region NPDM whose SAC grants fsp-srv and a
- * RO service, the two capabilities the stub needs. */
+ * RO service, the two capabilities the NRO host needs. */
 bool npdmIsDonorApplication(const NpdmInfo* info);
 
 /* Copies the donor NPDM with ACI0 program_id rewritten to title_id. The

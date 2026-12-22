@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "donor.h"
+#include "nso.h"
 #include "../shared/title_files.h"
 #include "../shared/title_id.h"
 
@@ -17,6 +18,9 @@ typedef enum {
 typedef struct {
     char path[NRO_TITLE_PATH_MAX];
     bool is_nso;
+    NsoKind nso_kind;
+    /* The user hid this title: it keeps its id but gets no tile. */
+    bool hidden;
     TitleEntryState state;
     uint64_t size;
     uint64_t mtime_sec;
@@ -31,13 +35,23 @@ typedef struct {
  * during sync initialization. */
 bool titlesInitialize(const DonorNpdm* donor, uint64_t title_base);
 
-/* Reloads ids.txt if it changed outside the mounter, rereads titles.txt when
- * its stat is stable, assigns title ids, and records file stats. adopted_ids
- * marks ids held by installed titles adopted at startup (or listed but
- * unreadable) so they are never reassigned. new_ids_allowed is false when
- * adoption could not list every installed title in the range. */
-void titlesPoll(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
+/* Reloads ids.txt if it changed outside the mounter, scans /switch and its
+ * direct subfolders for .nro and .nso files, assigns title ids and reads the
+ * hidden markers. A new or changed file is PRESENT once two polls saw the same
+ * size and mtime (the first poll applies immediately). adopted_ids marks ids
+ * held by installed titles adopted at startup (or listed but unreadable) so
+ * they are never reassigned. new_ids_allowed is false when adoption could not
+ * list every installed title in the range. */
+void titlesPoll(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
                 bool new_ids_allowed);
+
+/* Writes the hidden marker of title_id. The title stays hidden for this run
+ * even if the write fails. */
+void titlesHide(uint64_t title_id);
+
+/* True when the last titlesPoll saw a new or changed file it could not yet
+ * consider complete; another poll is needed before that file is mounted. */
+bool titlesHasUnsettledFiles(void);
 
 size_t titlesCount(void);
 const TitleEntry* titlesEntries(void);

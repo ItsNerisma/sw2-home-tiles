@@ -4,7 +4,7 @@
  * from the working 2 MiB probes stops the ro:1 registration.
  */
 #include "../mounter/boot.h"
-#include "../log.h"
+#include "sw2log.h"
 
 #include <stdio.h>
 #include <switch.h>

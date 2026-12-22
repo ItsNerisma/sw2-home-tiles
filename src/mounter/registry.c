@@ -1,7 +1,7 @@
 #include "registry.h"
 
 #include "nca.h"
-#include "log.h"
+#include "sw2log.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -48,6 +48,10 @@ static void setError(char* err, size_t err_cap, const char* format, ...) {
     va_start(args, format);
     vsnprintf(err, err_cap, format, args);
     va_end(args);
+}
+
+static u64 elapsedMs(u64 from, u64 to) {
+    return armTicksToNs(to - from) / 1000000ull;
 }
 
 static void contentIdFromBytes(NcmContentId* out, const uint8_t bytes[16]) {
@@ -282,6 +286,7 @@ static bool registerOnStorage(NcmSession* session, uint64_t title_id,
                               char* err, size_t err_cap) {
     bool created[NCA_COUNT] = {false, false, false};
     Result rc = 0;
+    const u64 t_start = armGetSystemTick();
     for (size_t i = 0; i < NCA_COUNT; i++) {
         if (!writeContent(&session->content_storage, set->content_id[i],
                           set->nca[i], set->nca_size[i], &created[i],
@@ -292,6 +297,8 @@ static bool registerOnStorage(NcmSession* session, uint64_t title_id,
             return false;
         }
     }
+
+    const u64 t_contents = armGetSystemTick();
 
     const NcmContentMetaKey key = applicationMetaKey(title_id);
     rc = ncmContentMetaDatabaseSet(&session->meta_database, &key, meta_data,
@@ -308,6 +315,8 @@ static bool registerOnStorage(NcmSession* session, uint64_t title_id,
         rollbackContents(session, set, created);
         return false;
     }
+
+    const u64 t_meta = armGetSystemTick();
 
     /* Goldleaf deletes the record before pushing a fresh Present entry;
      * a missing record is normal on a first install. */
@@ -327,6 +336,11 @@ static bool registerOnStorage(NcmSession* session, uint64_t title_id,
         logLine("registry: invalidate control data failed: 0x%x",
                 (unsigned)invalidate_rc);
     }
+    logLine("registry: 0x%016llx contents %llums, meta %llums, NS %llums",
+            (unsigned long long)title_id,
+            (unsigned long long)elapsedMs(t_start, t_contents),
+            (unsigned long long)elapsedMs(t_contents, t_meta),
+            (unsigned long long)elapsedMs(t_meta, armGetSystemTick()));
     return true;
 }
 
@@ -392,6 +406,32 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
     }
     setError(err, err_cap, "%s", last_error);
     return false;
+}
+
+RegistryPresence registryCheckTitle(uint64_t title_id,
+                                    const RegisteredTitleInfo* info) {
+    if (!g_ncm_ready || !info || !info->valid) {
+        return REGISTRY_TITLE_UNKNOWN;
+    }
+    NcmSession session;
+    Result rc = 0;
+    if (!ncmSessionOpen(&session, (NcmStorageId)info->storage_id, &rc)) {
+        return REGISTRY_TITLE_UNKNOWN;
+    }
+    const NcmContentMetaKey key = applicationMetaKey(title_id);
+    bool present = false;
+    rc = ncmContentMetaDatabaseHas(&session.meta_database, &present, &key);
+    for (size_t i = 0; i < NCA_COUNT && R_SUCCEEDED(rc) && present; i++) {
+        NcmContentId content_id;
+        contentIdFromBytes(&content_id, info->content_id[i]);
+        rc = ncmContentStorageHas(&session.content_storage, &present,
+                                  &content_id);
+    }
+    ncmSessionClose(&session);
+    if (R_FAILED(rc)) {
+        return REGISTRY_TITLE_UNKNOWN;
+    }
+    return present ? REGISTRY_TITLE_INSTALLED : REGISTRY_TITLE_DELETED;
 }
 
 bool registryRemoveTitle(uint64_t title_id,

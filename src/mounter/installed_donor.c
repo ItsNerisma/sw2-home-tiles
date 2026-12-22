@@ -1,7 +1,7 @@
 #include "installed_donor.h"
 
 #include "child_fs.h"
-#include "log.h"
+#include "sw2log.h"
 #include "npdm.h"
 #include "tickets.h"
 

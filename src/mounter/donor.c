@@ -1,5 +1,6 @@
 #include "donor.h"
 
+#include "../shared/title_files.h"
 #include "../shared/title_id.h"
 
 #include <dirent.h>
@@ -84,8 +85,8 @@ static bool readCandidate(const char* path, DonorNpdm* out) {
                               ? info.program_id_max
                               : SW2_APP_ID_MAX;
     const uint64_t aligned =
-        (low + NRO_MOUNTER_TITLE_ID_STRIDE - 1u) &
-        ~(NRO_MOUNTER_TITLE_ID_STRIDE - 1u);
+        (low + MOUNTER_TITLE_ID_STRIDE - 1u) &
+        ~(MOUNTER_TITLE_ID_STRIDE - 1u);
     if (aligned > high) {
         goto cleanup;
     }
@@ -171,7 +172,7 @@ bool donorLoadCached(const char* sd_root, DonorNpdm* out) {
     }
     memset(out, 0, sizeof(*out));
     const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
-    return tryPath(root, "/nro-mounter/donor.npdm", out);
+    return tryPath(root, MOUNTER_CONFIG_PATH "/donor.npdm", out);
 }
 
 bool donorScan(const char* sd_root, DonorNpdm* out) {
@@ -182,7 +183,7 @@ bool donorScan(const char* sd_root, DonorNpdm* out) {
     const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
 
     static const char* const direct_paths[] = {
-        "/nro-mounter/donor.npdm",
+        MOUNTER_CONFIG_PATH "/donor.npdm",
         "/switch/sw2-nro-forwarder/main.npdm",
         "/switch/main.npdm",
         "/main.npdm",
@@ -204,8 +205,8 @@ bool donorWriteSd(const char* sd_root, const DonorNpdm* donor) {
     }
     const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
     static const char* const names[] = {
-        "/nro-mounter/donor.npdm",
-        "/nro-mounter/codeinfo.bin",
+        MOUNTER_CONFIG_PATH "/donor.npdm",
+        MOUNTER_CONFIG_PATH "/codeinfo.bin",
     };
     const uint8_t* const data[] = {donor->npdm, donor->code_info};
     const size_t sizes[] = {donor->npdm_size, sizeof(donor->code_info)};
@@ -229,21 +230,21 @@ bool donorWriteSd(const char* sd_root, const DonorNpdm* donor) {
 bool donorAllowsTitleId(const DonorNpdm* donor, uint64_t title_id) {
     return donor && npdmTitleIdInRange(&donor->info, title_id) &&
            title_id != donor->info.host_program_id &&
-           (title_id & (NRO_MOUNTER_TITLE_ID_STRIDE - 1u)) == 0u;
+           (title_id & (MOUNTER_TITLE_ID_STRIDE - 1u)) == 0u;
 }
 
 uint64_t donorTitleBase(const DonorNpdm* donor) {
     if (!donor) {
         return 0;
     }
-    if (donorAllowsTitleId(donor, NRO_MOUNTER_TITLE_ID_BASE)) {
-        return NRO_MOUNTER_TITLE_ID_BASE;
+    if (donorAllowsTitleId(donor, MOUNTER_TITLE_ID_BASE)) {
+        return MOUNTER_TITLE_ID_BASE;
     }
     uint64_t low = donor->info.program_id_min > SW2_APP_ID_MIN
                        ? donor->info.program_id_min
                        : SW2_APP_ID_MIN;
-    low = (low + NRO_MOUNTER_TITLE_ID_STRIDE - 1u) &
-          ~(NRO_MOUNTER_TITLE_ID_STRIDE - 1u);
+    low = (low + MOUNTER_TITLE_ID_STRIDE - 1u) &
+          ~(MOUNTER_TITLE_ID_STRIDE - 1u);
     const uint64_t high = donor->info.program_id_max < SW2_APP_ID_MAX
                               ? donor->info.program_id_max
                               : SW2_APP_ID_MAX;
@@ -251,10 +252,10 @@ uint64_t donorTitleBase(const DonorNpdm* donor) {
         return 0;
     }
     if (low == donor->info.host_program_id) {
-        if (low > high - NRO_MOUNTER_TITLE_ID_STRIDE) {
+        if (low > high - MOUNTER_TITLE_ID_STRIDE) {
             return 0;
         }
-        low += NRO_MOUNTER_TITLE_ID_STRIDE;
+        low += MOUNTER_TITLE_ID_STRIDE;
     }
     return low;
 }

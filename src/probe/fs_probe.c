@@ -8,7 +8,7 @@
 #include "../mounter/boot.h"
 #include "../mounter/fs_patch.h"
 #include "../mounter/registry.h"
-#include "../log.h"
+#include "sw2log.h"
 
 #include <stdio.h>
 #include <switch.h>

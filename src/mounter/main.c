@@ -4,7 +4,7 @@
 #include "fs_patch.h"
 #include "hook.h"
 #include "installed_donor.h"
-#include "log.h"
+#include "sw2log.h"
 #include "power.h"
 #include "registry.h"
 #include "sync.h"
@@ -22,11 +22,31 @@ size_t __nx_heap_size = 0x2000000;
 void __appInit(void) {}
 void __appExit(void) {}
 
-#define HOOK_WAIT_NS 1000000000ull
-#define SYNC_POLL_EVERY_LOOPS 5u
+#define HOOK_WAIT_MS 1000u
 
 static u64 elapsedMs(u64 from, u64 to) {
     return armTicksToNs(to - from) / 1000000ull;
+}
+
+static u64 nowMs(void) {
+    return elapsedMs(0, armGetSystemTick());
+}
+
+/* Waits until the next sync poll is due. PSC requests are served meanwhile, and
+ * so are application launches when the hook has no thread of its own. */
+static void waitForNextPoll(HookState* polled_hook) {
+    const u64 due_ms = nowMs() + syncPollDelayMs();
+    for (u64 now = nowMs(); now < due_ms; now = nowMs()) {
+        const u64 left_ms = due_ms - now;
+        if (!polled_hook) {
+            (void)powerWait(syncUnmountAll, left_ms * 1000000ull);
+            continue;
+        }
+        (void)powerPoll(syncUnmountAll);
+        hookPoll(polled_hook,
+                 (left_ms < HOOK_WAIT_MS ? left_ms : HOOK_WAIT_MS) *
+                     1000000ull);
+    }
 }
 
 static void logDonor(const DonorNpdm* donor) {
@@ -85,7 +105,7 @@ int main(void) {
     }
     if (!have_donor) {
         logLine("mounter: no usable donor: no installed Application and no "
-                "main.npdm at sdmc:/nro-mounter/donor.npdm");
+                "main.npdm at sdmc:/switch/sw2-home-tiles/config/donor.npdm");
         bootStop(&boot);
         return 2;
     }
@@ -111,52 +131,46 @@ int main(void) {
         bootStop(&boot);
         return 4;
     }
-    syncAdoptInstalled();
     const u64 t_init = armGetSystemTick();
 
-    logLine("mounter: SD mounted, reading %s", NRO_MOUNTER_TITLES_PATH);
-    syncPoll();
-    const size_t mounted = syncMountedCount();
-    logLine("mounter: %zu title(s) registered", mounted);
-    const u64 t_sync = armGetSystemTick();
-
-    HookState hook;
+    /* The hook must be armed before any tile appears: an application launched
+     * without it has no SD card access. */
+    static HookState hook;
     const bool hook_ready =
         hookInitialize(&hook, fs_memory, boot.attach.fsConfig);
+    const bool hook_threaded = hook_ready && hookStartThread(&hook);
+    if (!hook_ready) {
+        logLine("mounter: PM hook unavailable; sync still runs");
+    } else if (!hook_threaded) {
+        logLine("mounter: no hook thread; launches wait for sync polls");
+    }
     const u64 t_hook = armGetSystemTick();
+
+    syncAdoptInstalled();
+    const u64 t_adopt = armGetSystemTick();
+
+    logLine("mounter: SD mounted, scanning %s", MOUNTER_SCAN_DIR);
+    syncPoll(nowMs());
+    logLine("mounter: %zu title(s) registered", syncMountedCount());
+    const u64 t_sync = armGetSystemTick();
+
     logLine("mounter: startup timing boot=%llums patch=%llums donor=%llums "
-            "init=%llums sync=%llums hook=%llums total=%llums",
+            "init=%llums hook=%llums adopt=%llums sync=%llums total=%llums",
             (unsigned long long)elapsedMs(t_start, t_boot),
             (unsigned long long)elapsedMs(t_boot, t_patch),
             (unsigned long long)elapsedMs(t_patch, t_donor),
             (unsigned long long)elapsedMs(t_donor, t_init),
-            (unsigned long long)elapsedMs(t_init, t_sync),
-            (unsigned long long)elapsedMs(t_sync, t_hook),
-            (unsigned long long)elapsedMs(t_start, t_hook));
+            (unsigned long long)elapsedMs(t_init, t_hook),
+            (unsigned long long)elapsedMs(t_hook, t_adopt),
+            (unsigned long long)elapsedMs(t_adopt, t_sync),
+            (unsigned long long)elapsedMs(t_start, t_sync));
     if (!powerInitialize()) {
         logLine("mounter: PSC shutdown notifications unavailable");
     }
-    if (!hook_ready) {
-        logLine("mounter: PM hook unavailable; sync still runs");
-        u32 ticks = 0;
-        for (;;) {
-            (void)powerPoll(syncUnmountAll);
-            svcSleepThread(250000000ull);
-            if (++ticks >= 20u) {
-                ticks = 0;
-                syncPoll();
-            }
-        }
-    }
 
-    u32 loops = 0;
+    HookState* polled_hook = hook_ready && !hook_threaded ? &hook : NULL;
     for (;;) {
-        (void)powerPoll(syncUnmountAll);
-        hookPoll(&hook, HOOK_WAIT_NS);
-        (void)powerPoll(syncUnmountAll);
-        if (++loops >= SYNC_POLL_EVERY_LOOPS) {
-            loops = 0;
-            syncPoll();
-        }
+        waitForNextPoll(polled_hook);
+        syncPoll(nowMs());
     }
 }

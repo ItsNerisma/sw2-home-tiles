@@ -6,15 +6,18 @@ ELF2NSO := $(DEVKITPRO)/tools/bin/elf2nso
 HOST_CC ?= cc
 .DEFAULT_GOAL := all
 include $(SDK)/switch2_cpu.mk
+SW2LOG ?= ../sw2-log-lib
+include $(SW2LOG)/sw2log.mk
 
 ARCH_FLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS := $(ARCH_FLAGS) -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
-          -I$(SDK)/include -Isrc
+          -I$(SDK)/include -Isrc $(SW2LOG_CFLAGS)
 LDFLAGS := $(ARCH_FLAGS) -specs=$(SDK)/switch.specs -Wl,--gc-sections
 LIBS := -L$(SDK)/lib -lounce_core
 
 BUILD := build
+APP_NAME := sw2-home-tiles
 MONTER_C_SOURCES := \
     src/mounter/main.c \
     src/mounter/boot.c \
@@ -26,7 +29,6 @@ MONTER_C_SOURCES := \
     src/mounter/ticket.c \
     src/mounter/fs_patch.c \
     src/mounter/fs_patch_code.c \
-    src/log.c \
     src/mounter/nro.c \
     src/mounter/nso.c \
     src/mounter/npdm.c \
@@ -42,16 +44,15 @@ MONTER_C_SOURCES := \
     src/shared/sha256.c
 MONTER_OBJECTS := \
     $(patsubst src/%.c,$(BUILD)/obj/%.o,$(MONTER_C_SOURCES)) \
-    $(BUILD)/obj/mounter/stub_blob.o
-STUB_C_SOURCES := src/stub/main.c src/log.c src/shared/title_files.c
-STUB_OBJECTS := \
-    $(BUILD)/obj/stub/main.o $(BUILD)/obj/stub/log.o \
-    $(BUILD)/obj/stub/nro_entry.o $(BUILD)/obj/shared/title_files.o
+    $(BUILD)/obj/mounter/nro_host_blob.o
+NRO_HOST_C_SOURCES := src/nro-host/main.c src/shared/title_files.c
+NRO_HOST_OBJECTS := \
+    $(BUILD)/obj/nro-host/main.o \
+    $(BUILD)/obj/nro-host/nro_entry.o $(BUILD)/obj/shared/title_files.o
 PROBE_C_SOURCES := \
     src/probe/aci0.c \
     src/mounter/boot.c \
-    src/mounter/child_sm.c \
-    src/log.c
+    src/mounter/child_sm.c
 PROBE_OBJECTS := \
     $(patsubst src/%.c,$(BUILD)/obj/probe/%.o,$(PROBE_C_SOURCES))
 PROBE_FS_C_SOURCES := \
@@ -63,26 +64,23 @@ PROBE_FS_C_SOURCES := \
     src/mounter/registry.c \
     src/mounter/nca.c \
     src/mounter/default_icon.c \
-    src/shared/sha256.c \
-    src/log.c
+    src/shared/sha256.c
 PROBE_FS_OBJECTS := \
     $(patsubst src/%.c,$(BUILD)/obj/probe_fs/%.o,$(PROBE_FS_C_SOURCES))
 
-
-
 .PHONY: all clean check test probe probe_fs
-all: $(BUILD)/mounter.nso $(BUILD)/stub.nso
+all: $(BUILD)/$(APP_NAME).nso $(BUILD)/nro-host.nso
 probe: $(BUILD)/probe.nso
 probe_fs: $(BUILD)/probe_fs.nso
 
 check:
 	$(CC) $(CFLAGS) -fsyntax-only $(MONTER_C_SOURCES)
-	$(CC) $(CFLAGS) -fsyntax-only $(STUB_C_SOURCES) \
+	$(CC) $(CFLAGS) -fsyntax-only $(NRO_HOST_C_SOURCES) \
 	    $(PROBE_C_SOURCES) $(PROBE_FS_C_SOURCES)
 
 # Header changes must rebuild every object: a stale child_sm.o linked the old
 # mig:usr handshake name after the protocol header moved to ro:1.
-HEADERS := $(wildcard src/*.h src/mounter/*.h src/shared/*.h)
+HEADERS := $(wildcard src/mounter/*.h src/shared/*.h) $(SW2LOG_HEADERS)
 
 $(BUILD)/obj/%.o: src/%.c $(HEADERS) | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -95,48 +93,37 @@ $(BUILD)/obj/probe_fs/%.o: src/%.c $(HEADERS) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Each NSO writes its daily logs under its own deployed name on the SD card.
-$(BUILD)/obj/log.o: src/log.c src/log.h Makefile $(HEADERS) | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLOG_NSO_NAME='"mounter"' -c $< -o $@
-$(BUILD)/obj/stub/log.o: src/log.c src/log.h Makefile $(HEADERS) | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLOG_NSO_NAME='"stub"' -c $< -o $@
-$(BUILD)/obj/probe/log.o: src/log.c src/log.h Makefile $(HEADERS) | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLOG_NSO_NAME='"probe"' -c $< -o $@
-$(BUILD)/obj/probe_fs/log.o: src/log.c src/log.h Makefile $(HEADERS) | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLOG_NSO_NAME='"probe_fs"' -c $< -o $@
-
-$(BUILD)/obj/stub/nro_entry.o: src/stub/nro_entry.S | $(BUILD)
+$(BUILD)/obj/nro-host/nro_entry.o: src/nro-host/nro_entry.S | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_FLAGS) -c $< -o $@
 
-$(BUILD)/obj/mounter/stub_blob.o: src/mounter/stub_blob.S $(BUILD)/stub.nso | $(BUILD)
+$(BUILD)/obj/mounter/nro_host_blob.o: src/mounter/nro_host_blob.S $(BUILD)/nro-host.nso | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_FLAGS) -c $< -o $@
 
-$(BUILD)/stub.elf: $(STUB_OBJECTS)
-	$(CC) $(LDFLAGS) $(STUB_OBJECTS) $(LIBS) -o $@
+# Both modules log under /switch/$(APP_NAME)/logs/; the NRO host sets its own file suffix.
+$(BUILD)/nro-host.elf: $(NRO_HOST_OBJECTS) $(SW2LOG_LIB)
+	$(CC) $(LDFLAGS) -Wl,--nx-module-name=$(APP_NAME) \
+	    $(NRO_HOST_OBJECTS) $(SW2LOG_LIB) $(LIBS) -o $@
 
-$(BUILD)/stub.nso: $(BUILD)/stub.elf
+$(BUILD)/nro-host.nso: $(BUILD)/nro-host.elf
 	$(ELF2NSO) $< $@
 
-$(BUILD)/mounter.elf: $(MONTER_OBJECTS)
-	$(CC) $(LDFLAGS) $(MONTER_OBJECTS) $(LIBS) -o $@
+$(BUILD)/$(APP_NAME).elf: $(MONTER_OBJECTS) $(SW2LOG_LIB)
+	$(CC) $(LDFLAGS) -Wl,--nx-module-name=$(APP_NAME) \
+	    $(MONTER_OBJECTS) $(SW2LOG_LIB) $(LIBS) -o $@
 
-$(BUILD)/mounter.nso: $(BUILD)/mounter.elf
+$(BUILD)/$(APP_NAME).nso: $(BUILD)/$(APP_NAME).elf
 	$(ELF2NSO) $< $@
 
-$(BUILD)/probe.elf: $(PROBE_OBJECTS)
-	$(CC) $(LDFLAGS) $(PROBE_OBJECTS) $(LIBS) -o $@
+$(BUILD)/probe.elf: $(PROBE_OBJECTS) $(SW2LOG_LIB)
+	$(CC) $(LDFLAGS) $(PROBE_OBJECTS) $(SW2LOG_LIB) $(LIBS) -o $@
 
 $(BUILD)/probe.nso: $(BUILD)/probe.elf
 	$(ELF2NSO) $< $@
 
-$(BUILD)/probe_fs.elf: $(PROBE_FS_OBJECTS)
-	$(CC) $(LDFLAGS) $(PROBE_FS_OBJECTS) $(LIBS) -o $@
+$(BUILD)/probe_fs.elf: $(PROBE_FS_OBJECTS) $(SW2LOG_LIB)
+	$(CC) $(LDFLAGS) $(PROBE_FS_OBJECTS) $(SW2LOG_LIB) $(LIBS) -o $@
 
 $(BUILD)/probe_fs.nso: $(BUILD)/probe_fs.elf
 	$(ELF2NSO) $< $@
@@ -144,7 +131,7 @@ $(BUILD)/probe_fs.nso: $(BUILD)/probe_fs.elf
 $(BUILD):
 	mkdir -p $(BUILD)
 
-HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Isrc
+HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Isrc $(SW2LOG_CFLAGS)
 TEST_SOURCES := \
     tests/test_formats.c \
     src/shared/sha256.c \
@@ -159,7 +146,7 @@ TEST_SOURCES := \
     src/shared/title_files.c
 SYNC_TEST_SOURCES := \
     tests/test_sync.c \
-    tests/stub_blob_host.c \
+    tests/nro_host_blob.c \
     src/shared/sha256.c \
     src/shared/title_files.c \
     src/mounter/nro.c \
@@ -169,7 +156,6 @@ SYNC_TEST_SOURCES := \
     src/mounter/donor.c \
     src/mounter/default_icon.c \
     src/mounter/titles.c \
-    src/log.c \
     src/mounter/sync.c
 TITLES_TEST_SOURCES := \
     tests/test_titles.c \
@@ -183,9 +169,9 @@ $(BUILD)/test_titles: $(TITLES_TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(TITLES_TEST_SOURCES) -o $@
 
-$(BUILD)/test_sync: $(SYNC_TEST_SOURCES) | $(BUILD)
+$(BUILD)/test_sync: $(SYNC_TEST_SOURCES) $(SW2LOG_HOST_LIB) | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(HOST_CC) $(HOST_CFLAGS) -DNRO_MOUNTER_DIR='"/tmp/nro-mounter-sync/nro-mounter"' -DNRO_MOUNTER_SD_PREFIX='"/tmp/nro-mounter-sync"' $(SYNC_TEST_SOURCES) -o $@
+	$(HOST_CC) $(HOST_CFLAGS) -DMOUNTER_SD_PREFIX='"/tmp/home-tiles-sync"' $(SYNC_TEST_SOURCES) $(SW2LOG_HOST_LIB) -o $@
 
 test: $(BUILD)/test_formats $(BUILD)/test_sync $(BUILD)/test_titles
 	./$(BUILD)/test_formats

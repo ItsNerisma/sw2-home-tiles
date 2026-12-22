@@ -1,6 +1,6 @@
 #include "boot.h"
 
-#include "log.h"
+#include "sw2log.h"
 #include "../shared/title_files.h"
 
 #include <stdio.h>
@@ -71,10 +71,13 @@ bool bootStart(BootContext* out) {
     }
     out->sd_mounted = true;
 
-    if (!directoryExists(NRO_MOUNTER_DIR)) {
-        if (mkdir(NRO_MOUNTER_DIR, 0777) != 0 &&
-            !directoryExists(NRO_MOUNTER_DIR)) {
-            printf("mounter: cannot create %s\n", NRO_MOUNTER_DIR);
+    /* Fails harmlessly when a folder exists; the check below decides. */
+    (void)mkdir(MOUNTER_SCAN_DIR, 0777);
+    (void)mkdir(MOUNTER_SD_PREFIX MOUNTER_HOME_PATH, 0777);
+    if (!directoryExists(MOUNTER_DIR)) {
+        if (mkdir(MOUNTER_DIR, 0777) != 0 &&
+            !directoryExists(MOUNTER_DIR)) {
+            printf("mounter: cannot create %s\n", MOUNTER_DIR);
             return false;
         }
     }

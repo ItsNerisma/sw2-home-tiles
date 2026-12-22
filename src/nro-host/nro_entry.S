@@ -14,7 +14,7 @@ nroLoaderSp:
  *                  u64 stack_top)
  * Switches to the NRO's stack and enters its homebrew ABI entry point with
  * x0=entries, x1=handle (UINT64_MAX for NRO entry), and x30 set to a
- * trampoline that switches back to this stub's stack when the NRO exits.
+ * trampoline that restores the NRO host's stack when the NRO exits.
  * libnx's exit path jumps to x30 after restoring the NRO's entry SP and
  * leaves the result code in w0; other registers are not preserved. */
 nroCallEntry:

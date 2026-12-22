@@ -1,6 +1,6 @@
 #include "tickets.h"
 
-#include "log.h"
+#include "sw2log.h"
 #include "ticket.h"
 
 #include <stdio.h>
@@ -59,7 +59,7 @@
 #define TICKET_LIST_READ_BYTES 0x4000u
 #define TICKET_LIST_LOG_LIMIT 8u
 
-#define TICKET_DUMP_DIR "/nro-mounter/ticket-dump"
+#define TICKET_DUMP_DIR "/switch/sw2-home-tiles/config/ticket-dump"
 #define TICKET_LIST_DUMP_PATH TICKET_DUMP_DIR "/00e1-ticket_list.bin"
 
 typedef struct {

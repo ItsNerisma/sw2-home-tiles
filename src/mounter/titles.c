@@ -2,14 +2,17 @@
 
 #include "titles.h"
 
-#include "log.h"
+#include "sw2log.h"
 #include "nro.h"
 #include "../shared/title_id.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,7 +23,7 @@
 #define TITLES_PROBLEM_MAX 512u
 #define TITLES_MESSAGE_BYTES 384u
 #define IDS_HEADER \
-    "# Managed by sw2-nro-mounter. Edit a path on its line to force that " \
+    "# Managed by sw2-home-tiles. Edit a path on its line to force that " \
     "title id.\n"
 
 typedef enum {
@@ -28,19 +31,6 @@ typedef enum {
     IDS_SOURCE_IDS,
     IDS_SOURCE_TMP,
 } IdsSource;
-
-typedef enum {
-    TITLES_STAT_OK = 0,
-    TITLES_STAT_MISSING,
-    TITLES_STAT_NOT_REGULAR,
-    TITLES_STAT_ERROR,
-} TitlesStatStatus;
-
-typedef enum {
-    TITLES_READ_OK = 0,
-    TITLES_READ_MISSING,
-    TITLES_READ_ERROR,
-} TitlesReadStatus;
 
 typedef struct {
     bool valid;
@@ -51,24 +41,26 @@ typedef struct {
 
 static const DonorNpdm* g_donor;
 static uint64_t g_title_base;
-static TitleEntry g_entries[NRO_MOUNTER_TITLE_ID_COUNT];
+static TitleEntry g_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_entry_count;
 /* Candidate buffers keep the previous state intact until a complete read
  * succeeds; they are static because the child stack is 0x5000 bytes. */
-static TitleEntry g_candidate_entries[NRO_MOUNTER_TITLE_ID_COUNT];
+static TitleEntry g_candidate_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_candidate_entry_count;
-static TitleIdRecord g_ids[NRO_MOUNTER_TITLE_ID_COUNT];
-static bool g_id_present[NRO_MOUNTER_TITLE_ID_COUNT];
-static bool g_id_persisted[NRO_MOUNTER_TITLE_ID_COUNT];
-static TitleIdRecord g_candidate_ids[NRO_MOUNTER_TITLE_ID_COUNT];
-static bool g_candidate_id_present[NRO_MOUNTER_TITLE_ID_COUNT];
+static TitleIdRecord g_ids[MOUNTER_TITLE_ID_COUNT];
+static bool g_id_present[MOUNTER_TITLE_ID_COUNT];
+static bool g_id_persisted[MOUNTER_TITLE_ID_COUNT];
+static TitleIdRecord g_candidate_ids[MOUNTER_TITLE_ID_COUNT];
+static bool g_candidate_id_present[MOUNTER_TITLE_ID_COUNT];
 static bool g_ids_dirty;
 static bool g_ids_reliable;
 static bool g_ids_recovery_pending;
 static IdsSource g_ids_source = IDS_SOURCE_MISSING;
 static FileStamp g_ids_stamp;
-static FileStamp g_titles_seen;
+static bool g_hidden[MOUNTER_TITLE_ID_COUNT];
+static bool g_hide_failed[MOUNTER_TITLE_ID_COUNT];
 static bool g_titles_startup;
+static bool g_unsettled_files;
 static bool g_ids_write_error_reported;
 
 static uint64_t g_prev_problems[TITLES_PROBLEM_MAX];
@@ -177,7 +169,7 @@ static bool idsChangesAllowed(void) {
 }
 
 static int findIdByPath(const char* path) {
-    for (unsigned i = 0; i < NRO_MOUNTER_TITLE_ID_COUNT; i++) {
+    for (unsigned i = 0; i < MOUNTER_TITLE_ID_COUNT; i++) {
         if (g_id_present[i] && titlePathEquals(g_ids[i].path, path)) {
             return (int)i;
         }
@@ -186,7 +178,7 @@ static int findIdByPath(const char* path) {
 }
 
 static bool candidatePathBound(const char* path) {
-    for (unsigned i = 0; i < NRO_MOUNTER_TITLE_ID_COUNT; i++) {
+    for (unsigned i = 0; i < MOUNTER_TITLE_ID_COUNT; i++) {
         if (g_candidate_id_present[i] &&
             titlePathEquals(g_candidate_ids[i].path, path)) {
             return true;
@@ -205,7 +197,7 @@ static void applyCandidateIds(void) {
     memset(g_ids, 0, sizeof(g_ids));
     memcpy(g_ids, g_candidate_ids, sizeof(g_ids));
     memcpy(g_id_present, g_candidate_id_present, sizeof(g_id_present));
-    for (unsigned i = 0; i < NRO_MOUNTER_TITLE_ID_COUNT; i++) {
+    for (unsigned i = 0; i < MOUNTER_TITLE_ID_COUNT; i++) {
         g_id_persisted[i] = true;
     }
     g_ids_dirty = false;
@@ -251,14 +243,14 @@ static bool parseIdsStream(FILE* file, char* reason, size_t reason_cap) {
             return false;
         }
         const uint64_t delta = record.title_id - g_title_base;
-        if ((delta % NRO_MOUNTER_TITLE_ID_STRIDE) != 0u) {
+        if ((delta % MOUNTER_TITLE_ID_STRIDE) != 0u) {
             snprintf(reason, reason_cap,
                      "line %u title id 0x%016llx not aligned to stride",
                      line_number, (unsigned long long)record.title_id);
             return false;
         }
-        const uint64_t index = delta / NRO_MOUNTER_TITLE_ID_STRIDE;
-        if (index >= NRO_MOUNTER_TITLE_ID_COUNT) {
+        const uint64_t index = delta / MOUNTER_TITLE_ID_STRIDE;
+        if (index >= MOUNTER_TITLE_ID_COUNT) {
             snprintf(reason, reason_cap,
                      "line %u title id 0x%016llx out of range", line_number,
                      (unsigned long long)record.title_id);
@@ -294,10 +286,10 @@ static bool parseIdsStream(FILE* file, char* reason, size_t reason_cap) {
 
 static void removeStaleTmp(void) {
     struct stat info;
-    if (stat(NRO_MOUNTER_IDS_TMP_PATH, &info) != 0) {
+    if (stat(MOUNTER_IDS_TMP_PATH, &info) != 0) {
         return;
     }
-    if (remove(NRO_MOUNTER_IDS_TMP_PATH) == 0) {
+    if (remove(MOUNTER_IDS_TMP_PATH) == 0) {
         logLine("ids: removed stale ids.txt.tmp; ids.txt takes precedence");
     } else if (errno != ENOENT) {
         logLine("ids: cannot remove stale ids.txt.tmp (errno %d)", errno);
@@ -346,14 +338,14 @@ static void logIdsUnreliable(const char* label, const char* reason) {
 
 static void loadIds(void) {
     g_ids_recovery_pending = false;
-    FILE* ids_file = fopen(NRO_MOUNTER_IDS_PATH, "rb");
+    FILE* ids_file = fopen(MOUNTER_IDS_PATH, "rb");
     if (ids_file) {
         removeStaleTmp();
         char reason[384];
         reason[0] = '\0';
         FileStamp stamp;
         const bool ok =
-            readIdsCandidate(ids_file, NRO_MOUNTER_IDS_PATH, reason,
+            readIdsCandidate(ids_file, MOUNTER_IDS_PATH, reason,
                              sizeof(reason), &stamp);
         if (fclose(ids_file) != 0 && ok) {
             snprintf(reason, sizeof(reason), "close error");
@@ -378,19 +370,19 @@ static void loadIds(void) {
     if (ids_errno != ENOENT) {
         g_ids_source = IDS_SOURCE_IDS;
         g_ids_reliable = false;
-        (void)statAnyPath(NRO_MOUNTER_IDS_PATH, &g_ids_stamp);
+        (void)statAnyPath(MOUNTER_IDS_PATH, &g_ids_stamp);
         logLine("ids: cannot open ids.txt (errno %d); keeping in-memory "
                 "associations, no new or moved title ids, and leaving "
                 "ids.txt untouched; fix ids.txt", ids_errno);
         return;
     }
 
-    FILE* tmp_file = fopen(NRO_MOUNTER_IDS_TMP_PATH, "rb");
+    FILE* tmp_file = fopen(MOUNTER_IDS_TMP_PATH, "rb");
     if (tmp_file) {
         char reason[384];
         reason[0] = '\0';
         FileStamp stamp;
-        bool ok = readIdsCandidate(tmp_file, NRO_MOUNTER_IDS_TMP_PATH,
+        bool ok = readIdsCandidate(tmp_file, MOUNTER_IDS_TMP_PATH,
                                    reason, sizeof(reason), &stamp);
         if (fclose(tmp_file) != 0 && ok) {
             snprintf(reason, sizeof(reason), "close error");
@@ -399,13 +391,13 @@ static void loadIds(void) {
         if (ok) {
             applyCandidateIds();
             logLine("ids: ids.txt missing; using ids.txt.tmp");
-            if (rename(NRO_MOUNTER_IDS_TMP_PATH, NRO_MOUNTER_IDS_PATH) == 0) {
+            if (rename(MOUNTER_IDS_TMP_PATH, MOUNTER_IDS_PATH) == 0) {
                 logLine("ids: recovered ids.txt from ids.txt.tmp");
                 if (!idsCommitSd()) {
                     logLine("ids: commit after ids.txt recovery failed");
                 }
                 g_ids_source = IDS_SOURCE_IDS;
-                if (!statAnyPath(NRO_MOUNTER_IDS_PATH, &g_ids_stamp)) {
+                if (!statAnyPath(MOUNTER_IDS_PATH, &g_ids_stamp)) {
                     g_ids_stamp.valid = false;
                 }
             } else {
@@ -428,7 +420,7 @@ static void loadIds(void) {
     if (tmp_errno != ENOENT) {
         g_ids_source = IDS_SOURCE_TMP;
         g_ids_reliable = false;
-        (void)statAnyPath(NRO_MOUNTER_IDS_TMP_PATH, &g_ids_stamp);
+        (void)statAnyPath(MOUNTER_IDS_TMP_PATH, &g_ids_stamp);
         logLine("ids: cannot open ids.txt.tmp (errno %d); keeping in-memory "
                 "associations, no new or moved title ids, and leaving "
                 "ids.txt untouched; fix ids.txt", tmp_errno);
@@ -447,9 +439,9 @@ static void loadIds(void) {
 static void reloadIdsIfChanged(void) {
     FileStamp ids_stamp;
     FileStamp tmp_stamp;
-    const bool ids_exists = statAnyPath(NRO_MOUNTER_IDS_PATH, &ids_stamp);
+    const bool ids_exists = statAnyPath(MOUNTER_IDS_PATH, &ids_stamp);
     const int ids_errno = ids_exists ? 0 : errno;
-    const bool tmp_exists = statAnyPath(NRO_MOUNTER_IDS_TMP_PATH, &tmp_stamp);
+    const bool tmp_exists = statAnyPath(MOUNTER_IDS_TMP_PATH, &tmp_stamp);
     const int tmp_errno = tmp_exists ? 0 : errno;
 
     if (g_ids_source == IDS_SOURCE_TMP && g_ids_recovery_pending) {
@@ -463,14 +455,14 @@ static void reloadIdsIfChanged(void) {
                 loadIds();
                 return;
             }
-            if (rename(NRO_MOUNTER_IDS_TMP_PATH, NRO_MOUNTER_IDS_PATH) == 0) {
+            if (rename(MOUNTER_IDS_TMP_PATH, MOUNTER_IDS_PATH) == 0) {
                 logLine("ids: recovered ids.txt from ids.txt.tmp");
                 if (!idsCommitSd()) {
                     logLine("ids: commit after ids.txt recovery failed");
                 }
                 g_ids_source = IDS_SOURCE_IDS;
                 g_ids_recovery_pending = false;
-                if (!statAnyPath(NRO_MOUNTER_IDS_PATH, &g_ids_stamp)) {
+                if (!statAnyPath(MOUNTER_IDS_PATH, &g_ids_stamp)) {
                     g_ids_stamp.valid = false;
                 }
             }
@@ -518,234 +510,255 @@ static void reloadIdsIfChanged(void) {
     }
 }
 
-static TitlesStatStatus statTitlesFile(FileStamp* out, int* out_errno) {
-    struct stat info;
-    if (stat(NRO_MOUNTER_TITLES_PATH, &info) != 0) {
-        if (errno == ENOENT || errno == ENOTDIR) {
-            out->valid = false;
-            return TITLES_STAT_MISSING;
-        }
-        if (out_errno) {
-            *out_errno = errno;
-        }
-        out->valid = false;
-        return TITLES_STAT_ERROR;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        out->valid = false;
-        return TITLES_STAT_NOT_REGULAR;
-    }
-    stampFromStat(&info, out);
-    return TITLES_STAT_OK;
+static bool stampUnchanged(const TitleEntry* left, const TitleEntry* right) {
+    return left->size == right->size && left->mtime_sec == right->mtime_sec &&
+           left->mtime_nsec == right->mtime_nsec;
 }
 
-static void readTitlesFile(TitleEntry* out, size_t* out_count,
-                           TitlesReadStatus* out_status) {
-    *out_count = 0u;
-    FILE* file = fopen(NRO_MOUNTER_TITLES_PATH, "rb");
-    if (!file) {
-        if (errno == ENOENT || errno == ENOTDIR) {
-            *out_status = TITLES_READ_MISSING;
-            return;
+static const TitleEntry* previousEntry(const char* path) {
+    for (size_t i = 0; i < g_entry_count; i++) {
+        if (titlePathEquals(g_entries[i].path, path)) {
+            return &g_entries[i];
         }
-        reportProblem("cannot open titles.txt (errno %d); keeping previous "
-                      "entries", errno);
-        *out_status = TITLES_READ_ERROR;
+    }
+    return NULL;
+}
+
+static TitleEntry* appendCandidate(const char* path) {
+    if (g_candidate_entry_count >= MOUNTER_TITLE_ID_COUNT) {
+        reportProblem("more than %u files in /switch; %s ignored",
+                      (unsigned)MOUNTER_TITLE_ID_COUNT, path);
+        return NULL;
+    }
+    TitleEntry* entry = &g_candidate_entries[g_candidate_entry_count++];
+    memset(entry, 0, sizeof(*entry));
+    snprintf(entry->path, sizeof(entry->path), "%s", path);
+    entry->is_nso = titlePathIsNso(path);
+    return entry;
+}
+
+/* Keeps what was known about a file, or a folder's files when path ends with
+ * '/', that could not be examined: nothing is unmounted or rebuilt. */
+static void carryPrevious(const char* path) {
+    const size_t length = strlen(path);
+    const bool folder = length > 0u && path[length - 1u] == '/';
+    for (size_t i = 0; i < g_entry_count; i++) {
+        const TitleEntry* old = &g_entries[i];
+        if (folder ? strncmp(old->path, path, length) != 0
+                   : !titlePathEquals(old->path, path)) {
+            continue;
+        }
+        TitleEntry* entry = appendCandidate(old->path);
+        if (entry) {
+            *entry = *old;
+            entry->state = TITLE_ENTRY_UNKNOWN;
+            entry->has_title_id = false;
+        }
+    }
+}
+
+static void addFile(const char* path, const struct stat* info) {
+    TitleEntry* entry = appendCandidate(path);
+    if (!entry) {
         return;
     }
-    char line[NRO_TITLE_LINE_MAX];
-    size_t length = 0u;
-    unsigned line_number = 0u;
+    entry->size = (uint64_t)info->st_size;
+    entry->mtime_sec = (uint64_t)info->st_mtim.tv_sec;
+    entry->mtime_nsec = (uint64_t)info->st_mtim.tv_nsec;
+    const TitleEntry* old = previousEntry(path);
+    const bool same = old && stampUnchanged(old, entry);
+    /* A file still being written changes between two polls. */
+    if (!same && !g_titles_startup) {
+        entry->state = TITLE_ENTRY_UNKNOWN;
+        g_unsettled_files = true;
+        return;
+    }
+    entry->state = TITLE_ENTRY_PRESENT;
+    if (!entry->is_nso) {
+        return;
+    }
+    if (same && old->nso_kind != NSO_KIND_UNREADABLE) {
+        entry->nso_kind = old->nso_kind;
+    } else {
+        char full_path[NRO_TITLE_FS_PATH_MAX];
+        entry->nso_kind = titlePathToFs(path, full_path, sizeof(full_path))
+                              ? nsoClassifyFile(full_path)
+                              : NSO_KIND_UNREADABLE;
+    }
+    if (entry->nso_kind == NSO_KIND_UNREADABLE) {
+        entry->state = TITLE_ENTRY_UNKNOWN;
+        reportProblem("cannot read NSO %s", path);
+    } else if (entry->nso_kind == NSO_KIND_INVALID) {
+        reportProblem("%s is not an NSO0 image; ignored", path);
+    }
+}
+
+/* Scans /switch (folder is "") or one of its direct subfolders. Returns false
+ * when the directory cannot be listed. */
+static bool scanDirectory(const char* folder) {
+    /* One buffer set per depth: the child stack is too small for them. */
+    static char dir_paths[2][NRO_TITLE_FS_PATH_MAX];
+    static char full_paths[2][NRO_TITLE_FS_PATH_MAX];
+    static char sd_paths[2][NRO_TITLE_FS_PATH_MAX];
+    const unsigned depth = folder[0] == '\0' ? 0u : 1u;
+    snprintf(dir_paths[depth], NRO_TITLE_FS_PATH_MAX, "%s%s%s",
+             MOUNTER_SCAN_DIR, depth ? "/" : "", folder);
+    DIR* dir = opendir(dir_paths[depth]);
+    if (!dir) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return true;
+        }
+        reportProblem("cannot open %s (errno %d); keeping previous entries",
+                      dir_paths[depth], errno);
+        return false;
+    }
+    bool ok = true;
     for (;;) {
-        const TitleReadResult read =
-            titleFileReadLine(file, line, sizeof(line), &length);
-        if (read == TITLE_READ_EOF) {
+        errno = 0;
+        const struct dirent* item = readdir(dir);
+        if (!item) {
+            if (errno != 0) {
+                reportProblem("cannot list %s (errno %d); keeping previous "
+                              "entries", dir_paths[depth], errno);
+                ok = false;
+            }
             break;
         }
-        if (read == TITLE_READ_ERROR) {
-            reportProblem("cannot read titles.txt; keeping previous entries");
-            (void)fclose(file);
-            *out_status = TITLES_READ_ERROR;
-            return;
-        }
-        line_number++;
-        if (read == TITLE_READ_OVERLONG) {
-            reportProblem("titles.txt line %u too long; ignored",
-                          line_number);
+        const char* name = item->d_name;
+        /* Dot files include macOS "._" copies, which are not executables. */
+        if (name[0] == '.') {
             continue;
         }
-        if (line_number == 1u && length >= 3u &&
-            (uint8_t)line[0] == 0xEFu && (uint8_t)line[1] == 0xBBu &&
-            (uint8_t)line[2] == 0xBFu) {
-            memmove(line, line + 3u, length - 3u);
-            length -= 3u;
-            line[length] = '\0';
-        }
-        char path[NRO_TITLE_PATH_MAX];
-        const TitleEntryResult parsed =
-            titleEntryParseLine(line, length, path);
-        if (parsed == TITLE_LINE_SKIP) {
-            continue;
-        }
-        if (parsed == TITLE_LINE_RELATIVE) {
-            reportProblem("titles.txt line %u is not an absolute path; "
-                          "ignored", line_number);
-            continue;
-        }
-        if (parsed == TITLE_LINE_TAB) {
-            reportProblem("titles.txt line %u contains a tab; ignored",
-                          line_number);
-            continue;
-        }
-        if (parsed == TITLE_LINE_TOO_LONG) {
-            reportProblem("titles.txt line %u is too long; ignored",
-                          line_number);
-            continue;
-        }
-        if (parsed == TITLE_LINE_EXTENSION) {
-            reportProblem("titles.txt line %u does not end in .nro or .nso; "
-                          "ignored", line_number);
-            continue;
-        }
-        if (parsed == TITLE_LINE_CONTROL) {
-            reportProblem("titles.txt line %u contains a control character; "
-                          "ignored", line_number);
-            continue;
-        }
-
-        bool duplicate = false;
-        for (size_t i = 0; i < *out_count; i++) {
-            if (titlePathEquals(out[i].path, path)) {
-                duplicate = true;
-                break;
+        const int sd_length =
+            snprintf(sd_paths[depth], NRO_TITLE_FS_PATH_MAX, "/switch/%s%s%s",
+                     folder, depth ? "/" : "", name);
+        const int full_length =
+            snprintf(full_paths[depth], NRO_TITLE_FS_PATH_MAX, "%s/%s",
+                     dir_paths[depth], name);
+        const bool launchable = titlePathIsNro(name) || titlePathIsNso(name);
+        if (sd_length < 0 || sd_length >= (int)NRO_TITLE_PATH_MAX ||
+            full_length < 0 || full_length >= (int)NRO_TITLE_FS_PATH_MAX ||
+            strpbrk(name, "\t\r\n")) {
+            if (launchable) {
+                reportProblem("unusable path for %s in /switch; ignored", name);
             }
-        }
-        if (duplicate) {
-            reportProblem("titles.txt line %u duplicate path %s; ignored",
-                          line_number, path);
             continue;
         }
-        if (*out_count >= NRO_MOUNTER_TITLE_ID_COUNT) {
-            reportProblem("titles.txt line %u exceeds %u entries; %s "
-                          "ignored", line_number,
-                          (unsigned)NRO_MOUNTER_TITLE_ID_COUNT, path);
-            continue;
-        }
-        TitleEntry* entry = &out[(*out_count)++];
-        memset(entry, 0, sizeof(*entry));
-        memcpy(entry->path, path, sizeof(entry->path));
-        entry->is_nso = titlePathIsNso(path);
-        char full_path[NRO_TITLE_FS_PATH_MAX];
         struct stat info;
-        if (!titlePathToFs(path, full_path, sizeof(full_path))) {
-            entry->state = TITLE_ENTRY_ABSENT;
-            reportProblem("listed file not found: %s", path);
+        if (stat(full_paths[depth], &info) != 0) {
+            if (errno != ENOENT && errno != ENOTDIR) {
+                reportProblem("cannot stat %s (errno %d); keeping previous "
+                              "state", sd_paths[depth], errno);
+                carryPrevious(sd_paths[depth]);
+            }
             continue;
         }
-        if (stat(full_path, &info) == 0) {
-            if (S_ISREG(info.st_mode)) {
-                entry->state = TITLE_ENTRY_PRESENT;
-                entry->size = (uint64_t)info.st_size;
-                entry->mtime_sec = (uint64_t)info.st_mtim.tv_sec;
-                entry->mtime_nsec = (uint64_t)info.st_mtim.tv_nsec;
-            } else {
-                entry->state = TITLE_ENTRY_ABSENT;
-                reportProblem("listed file not found: %s", path);
+        if (S_ISDIR(info.st_mode)) {
+            if (depth == 0u && !scanDirectory(name)) {
+                const size_t length = strlen(sd_paths[0]);
+                sd_paths[0][length] = '/';
+                sd_paths[0][length + 1u] = '\0';
+                carryPrevious(sd_paths[0]);
             }
-        } else if (errno == ENOENT || errno == ENOTDIR) {
-            entry->state = TITLE_ENTRY_ABSENT;
-            reportProblem("listed file not found: %s", path);
-        } else {
-            const int stat_errno = errno;
-            entry->state = TITLE_ENTRY_UNKNOWN;
-            reportProblem("cannot stat listed file %s (errno %d); keeping "
-                          "previous state", path, stat_errno);
+            continue;
+        }
+        if (launchable && S_ISREG(info.st_mode)) {
+            addFile(sd_paths[depth], &info);
         }
     }
-    if (ferror(file)) {
-        reportProblem("cannot read titles.txt; keeping previous entries");
-        (void)fclose(file);
-        *out_status = TITLES_READ_ERROR;
-        return;
-    }
-    if (fclose(file) != 0) {
-        reportProblem("cannot read titles.txt; keeping previous entries");
-        *out_status = TITLES_READ_ERROR;
-        return;
-    }
-    *out_status = TITLES_READ_OK;
+    closedir(dir);
+    return ok;
 }
 
-/* Applies titles.txt only after its (size, mtime) matches the previous poll
- * and did not change between the stat before and after reading. The first
- * poll after startup applies immediately when both stats match. */
-static void pollTitlesFile(void) {
-    FileStamp before;
-    int stat_errno = 0;
-    const TitlesStatStatus status = statTitlesFile(&before, &stat_errno);
-    if (status == TITLES_STAT_MISSING) {
-        reportProblem("titles.txt missing; no entries");
-        g_entry_count = 0u;
-        g_titles_seen.valid = false;
-        return;
-    }
-    if (status != TITLES_STAT_OK) {
-        if (status == TITLES_STAT_NOT_REGULAR) {
-            reportProblem("titles.txt is not a regular file; keeping "
-                          "previous entries");
-        } else {
-            reportProblem("cannot stat titles.txt (errno %d); keeping "
-                          "previous entries", stat_errno);
-        }
-        return;
-    }
-    const bool have_previous = g_titles_seen.valid;
-    const bool same_as_previous =
-        have_previous && stampsEqual(&g_titles_seen, &before);
-    const bool startup_first = !have_previous && g_titles_startup;
-    if (!same_as_previous && !startup_first) {
-        /* A changed stat is only a candidate; wait for the next poll to see
-         * the same size and mtime before applying it. */
-        g_titles_seen = before;
-        return;
-    }
+static int comparePaths(const void* left, const void* right) {
+    return strcasecmp(((const TitleEntry*)left)->path,
+                      ((const TitleEntry*)right)->path);
+}
 
-    TitlesReadStatus read_status = TITLES_READ_OK;
-    readTitlesFile(g_candidate_entries, &g_candidate_entry_count,
-                   &read_status);
-    FileStamp after;
-    int after_errno = 0;
-    const TitlesStatStatus after_status =
-        statTitlesFile(&after, &after_errno);
-    if (read_status == TITLES_READ_MISSING ||
-        after_status == TITLES_STAT_MISSING) {
-        reportProblem("titles.txt missing; no entries");
-        g_entry_count = 0u;
-        g_titles_seen.valid = false;
+static void scanFiles(void) {
+    g_candidate_entry_count = 0u;
+    if (!scanDirectory("")) {
         return;
     }
-    if (read_status != TITLES_READ_OK) {
-        if (after_status == TITLES_STAT_OK) {
-            g_titles_seen = after;
-        }
-        return;
-    }
-    if (after_status != TITLES_STAT_OK ||
-        !stampsEqual(&before, &after)) {
-        if (after_status == TITLES_STAT_OK) {
-            g_titles_seen = after;
-        } else {
-            g_titles_seen.valid = false;
-        }
-        return;
-    }
-    const size_t bytes =
-        g_candidate_entry_count * sizeof(g_candidate_entries[0]);
-    if (bytes > 0u) {
-        memcpy(g_entries, g_candidate_entries, bytes);
-    }
+    /* Directory order is arbitrary; new ids follow path order. */
+    qsort(g_candidate_entries, g_candidate_entry_count,
+          sizeof(g_candidate_entries[0]), comparePaths);
+    memcpy(g_entries, g_candidate_entries,
+           g_candidate_entry_count * sizeof(g_entries[0]));
     g_entry_count = g_candidate_entry_count;
-    g_titles_seen = before;
+}
+
+static void loadHidden(void) {
+    bool found[MOUNTER_TITLE_ID_COUNT];
+    memset(found, 0, sizeof(found));
+    DIR* dir = opendir(MOUNTER_HIDDEN_DIR);
+    if (!dir) {
+        if (errno == ENOENT) {
+            memset(g_hidden, 0, sizeof(g_hidden));
+        } else {
+            reportProblem("cannot open hidden/ (errno %d); keeping previous "
+                          "state", errno);
+        }
+        return;
+    }
+    for (;;) {
+        errno = 0;
+        const struct dirent* item = readdir(dir);
+        if (!item) {
+            break;
+        }
+        uint64_t title_id = 0;
+        if (!titleIdParse16(item->d_name, strlen(item->d_name), &title_id)) {
+            continue;
+        }
+        const int index = titleIdIndexFor(g_title_base, title_id);
+        if (index >= 0) {
+            found[index] = true;
+        }
+    }
+    const bool complete = errno == 0;
+    closedir(dir);
+    if (complete) {
+        memcpy(g_hidden, found, sizeof(g_hidden));
+    }
+}
+
+static void applyHidden(void) {
+    for (size_t i = 0; i < g_entry_count; i++) {
+        TitleEntry* entry = &g_entries[i];
+        const int index = entry->has_title_id
+                              ? titleIdIndexFor(g_title_base, entry->title_id)
+                              : -1;
+        entry->hidden =
+            index >= 0 && (g_hidden[index] || g_hide_failed[index]);
+    }
+}
+
+void titlesHide(uint64_t title_id) {
+    const int index = titleIdIndexFor(g_title_base, title_id);
+    if (index < 0) {
+        return;
+    }
+    char hex[17];
+    titleIdFormat(title_id, hex);
+    char path[NRO_TITLE_FS_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", MOUNTER_HIDDEN_DIR, hex);
+    bool ok = mkdir(MOUNTER_DIR, 0777) == 0 || errno == EEXIST;
+    ok = ok && (mkdir(MOUNTER_HIDDEN_DIR, 0777) == 0 || errno == EEXIST);
+    FILE* file = ok ? fopen(path, "wb") : NULL;
+    ok = file != NULL;
+    if (file) {
+        /* The path is only there to tell the user which title this is. */
+        ok = fprintf(file, "%s\n",
+                     g_id_present[index] ? g_ids[index].path : "") > 0;
+        ok = fclose(file) == 0 && ok;
+    }
+    ok = ok && idsCommitSd();
+    g_hidden[index] = true;
+    g_hide_failed[index] = !ok;
+    if (!ok) {
+        logLine("titles: cannot write %s; hidden until restart", path);
+    }
 }
 
 static void copyIdentity(char* name, size_t name_cap, char* author,
@@ -761,7 +774,7 @@ static bool entryIdentity(const TitleEntry* entry, char* name, size_t name_cap,
                           char* author, size_t author_cap) {
     if (entry->is_nso) {
         char stem[NRO_TITLE_PATH_MAX];
-        titlePathStem(entry->path, stem);
+        titlePathNsoName(entry->path, stem);
         copyIdentity(name, name_cap, author, author_cap, stem, "");
         return true;
     }
@@ -789,6 +802,11 @@ static bool entryIdentity(const TitleEntry* entry, char* name, size_t name_cap,
     return false;
 }
 
+static bool entryIgnored(const TitleEntry* entry) {
+    return entry->nso_kind == NSO_KIND_INVALID ||
+           entry->nso_kind == NSO_KIND_EXCLUDED;
+}
+
 static void updateNsoIdentities(void) {
     for (size_t i = 0; i < g_entry_count; i++) {
         TitleEntry* entry = &g_entries[i];
@@ -802,7 +820,7 @@ static void updateNsoIdentities(void) {
         char stem[NRO_TITLE_PATH_MAX];
         char name[NRO_TITLE_NAME_MAX];
         char author[NRO_TITLE_AUTHOR_MAX];
-        titlePathStem(entry->path, stem);
+        titlePathNsoName(entry->path, stem);
         copyIdentity(name, sizeof(name), author, sizeof(author), stem, "");
         if (strcmp(g_ids[index].name, name) != 0 ||
             strcmp(g_ids[index].author, author) != 0) {
@@ -813,9 +831,9 @@ static void updateNsoIdentities(void) {
     }
 }
 
-static void assignTitleIds(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
+static void assignTitleIds(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
                            bool new_ids_allowed) {
-    bool used[NRO_MOUNTER_TITLE_ID_COUNT];
+    bool used[MOUNTER_TITLE_ID_COUNT];
     memset(used, 0, sizeof(used));
 
     /* Paths already bound in ids.txt keep their title id even if the file
@@ -823,7 +841,7 @@ static void assignTitleIds(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
     for (size_t i = 0; i < g_entry_count; i++) {
         TitleEntry* entry = &g_entries[i];
         const int index = findIdByPath(entry->path);
-        if (index < 0 || used[index]) {
+        if (entryIgnored(entry) || index < 0 || used[index]) {
             continue;
         }
         entry->title_id = titleIdForIndex(g_title_base, (unsigned)index);
@@ -838,7 +856,7 @@ static void assignTitleIds(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
 
     for (size_t i = 0; i < g_entry_count; i++) {
         TitleEntry* entry = &g_entries[i];
-        if (entry->has_title_id ||
+        if (entryIgnored(entry) || entry->has_title_id ||
             entry->state != TITLE_ENTRY_PRESENT) {
             continue;
         }
@@ -851,7 +869,7 @@ static void assignTitleIds(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
 
         int match = -1;
         if (name[0] != '\0') {
-            for (unsigned index = 0; index < NRO_MOUNTER_TITLE_ID_COUNT;
+            for (unsigned index = 0; index < MOUNTER_TITLE_ID_COUNT;
                  index++) {
                 if (!g_id_present[index] || used[index]) {
                     continue;
@@ -887,7 +905,7 @@ static void assignTitleIds(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
             continue;
         }
         int free_index = -1;
-        for (unsigned index = 0; index < NRO_MOUNTER_TITLE_ID_COUNT;
+        for (unsigned index = 0; index < MOUNTER_TITLE_ID_COUNT;
              index++) {
             const uint64_t title_id =
                 titleIdForIndex(g_title_base, index);
@@ -946,22 +964,31 @@ bool titlesInitialize(const DonorNpdm* donor, uint64_t title_base) {
     g_ids_source = IDS_SOURCE_MISSING;
     g_ids_stamp.valid = false;
     g_ids_write_error_reported = false;
-    g_titles_seen.valid = false;
+    memset(g_hidden, 0, sizeof(g_hidden));
+    memset(g_hide_failed, 0, sizeof(g_hide_failed));
     g_titles_startup = true;
+    g_unsettled_files = false;
     g_prev_problem_count = 0u;
     g_next_problem_count = 0u;
     loadIds();
     return true;
 }
 
-void titlesPoll(const bool adopted_ids[NRO_MOUNTER_TITLE_ID_COUNT],
+void titlesPoll(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
                 bool new_ids_allowed) {
     g_next_problem_count = 0u;
+    g_unsettled_files = false;
     reloadIdsIfChanged();
-    pollTitlesFile();
+    scanFiles();
     assignTitleIds(adopted_ids, new_ids_allowed);
+    loadHidden();
+    applyHidden();
     g_titles_startup = false;
     finishProblems();
+}
+
+bool titlesHasUnsettledFiles(void) {
+    return g_unsettled_files;
 }
 
 size_t titlesCount(void) {
@@ -995,7 +1022,7 @@ void titlesSetIdentity(uint64_t title_id, const char* name,
 }
 
 static void markIdsPersisted(void) {
-    for (unsigned i = 0; i < NRO_MOUNTER_TITLE_ID_COUNT; i++) {
+    for (unsigned i = 0; i < MOUNTER_TITLE_ID_COUNT; i++) {
         g_id_persisted[i] = true;
     }
     for (size_t i = 0; i < g_entry_count; i++) {
@@ -1009,7 +1036,7 @@ static bool writeIdsFile(void) {
     if (!idsChangesAllowed()) {
         return false;
     }
-    FILE* file = fopen(NRO_MOUNTER_IDS_TMP_PATH, "wb");
+    FILE* file = fopen(MOUNTER_IDS_TMP_PATH, "wb");
     if (!file) {
         reportWriteError("ids: cannot open ids.txt.tmp for writing (errno "
                          "%d); keeping associations in memory; will retry",
@@ -1018,7 +1045,7 @@ static bool writeIdsFile(void) {
     }
     bool ok = fputs(IDS_HEADER, file) >= 0;
     char line[NRO_TITLE_LINE_MAX];
-    for (unsigned i = 0; i < NRO_MOUNTER_TITLE_ID_COUNT && ok; i++) {
+    for (unsigned i = 0; i < MOUNTER_TITLE_ID_COUNT && ok; i++) {
         if (!g_id_present[i]) {
             continue;
         }
@@ -1049,17 +1076,17 @@ static bool writeIdsFile(void) {
     if (!ok) {
         reportWriteError("ids: write of ids.txt.tmp failed; keeping "
                          "associations in memory; will retry");
-        (void)remove(NRO_MOUNTER_IDS_TMP_PATH);
+        (void)remove(MOUNTER_IDS_TMP_PATH);
         return false;
     }
-    if (remove(NRO_MOUNTER_IDS_PATH) != 0 && errno != ENOENT) {
+    if (remove(MOUNTER_IDS_PATH) != 0 && errno != ENOENT) {
         const int remove_errno = errno;
         reportWriteError("ids: cannot remove old ids.txt (errno %d); keeping "
                          "ids.txt; will retry", remove_errno);
-        (void)remove(NRO_MOUNTER_IDS_TMP_PATH);
+        (void)remove(MOUNTER_IDS_TMP_PATH);
         return false;
     }
-    if (rename(NRO_MOUNTER_IDS_TMP_PATH, NRO_MOUNTER_IDS_PATH) != 0) {
+    if (rename(MOUNTER_IDS_TMP_PATH, MOUNTER_IDS_PATH) != 0) {
         const int rename_errno = errno;
         reportWriteError("ids: cannot rename ids.txt.tmp to ids.txt (errno "
                          "%d); will retry", rename_errno);
@@ -1067,7 +1094,7 @@ static bool writeIdsFile(void) {
     }
     g_ids_source = IDS_SOURCE_IDS;
     g_ids_recovery_pending = false;
-    if (!statAnyPath(NRO_MOUNTER_IDS_PATH, &g_ids_stamp)) {
+    if (!statAnyPath(MOUNTER_IDS_PATH, &g_ids_stamp)) {
         g_ids_stamp.valid = false;
     }
     if (!idsCommitSd()) {

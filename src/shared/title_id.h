@@ -11,33 +11,33 @@
  * NPDM ACID must allow the chosen id; the mounter may re-base the range on a
  * donor whose ProgramIdMin/Max excludes the preferred base.
  */
-#define NRO_MOUNTER_TITLE_ID_BASE 0x0400F00000000000ull
-#define NRO_MOUNTER_TITLE_ID_STRIDE 0x2000ull
-#define NRO_MOUNTER_TITLE_ID_COUNT 256u
+#define MOUNTER_TITLE_ID_BASE 0x0400F00000000000ull
+#define MOUNTER_TITLE_ID_STRIDE 0x2000ull
+#define MOUNTER_TITLE_ID_COUNT 256u
 
 static inline uint64_t titleIdForIndex(uint64_t base, unsigned index) {
-    return base + (uint64_t)index * NRO_MOUNTER_TITLE_ID_STRIDE;
+    return base + (uint64_t)index * MOUNTER_TITLE_ID_STRIDE;
 }
 
-/* Returns the stride-aligned index in [0, NRO_MOUNTER_TITLE_ID_COUNT), or -1
+/* Returns the stride-aligned index in [0, MOUNTER_TITLE_ID_COUNT), or -1
  * when title_id is below base, misaligned or outside the range. */
 static inline int titleIdIndexFor(uint64_t base, uint64_t title_id) {
     if (base == 0u || title_id < base) {
         return -1;
     }
     const uint64_t delta = title_id - base;
-    if ((delta % NRO_MOUNTER_TITLE_ID_STRIDE) != 0u) {
+    if ((delta % MOUNTER_TITLE_ID_STRIDE) != 0u) {
         return -1;
     }
-    const uint64_t index = delta / NRO_MOUNTER_TITLE_ID_STRIDE;
-    if (index >= NRO_MOUNTER_TITLE_ID_COUNT) {
+    const uint64_t index = delta / MOUNTER_TITLE_ID_STRIDE;
+    if (index >= MOUNTER_TITLE_ID_COUNT) {
         return -1;
     }
     return (int)index;
 }
 
 #define TITLE_ID_FROM_INDEX(index) \
-    titleIdForIndex(NRO_MOUNTER_TITLE_ID_BASE, (index))
+    titleIdForIndex(MOUNTER_TITLE_ID_BASE, (index))
 
 static inline void titleIdFormat(uint64_t title_id, char out[17]) {
     static const char digits[] = "0123456789abcdef";

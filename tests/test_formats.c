@@ -346,7 +346,7 @@ static void testNpdm(void) {
                                       high, 0u, false, "ldr:ro");
     assert(npdmInspect(variant, variant_size, &info));
     assert(!npdmIsDonorApplication(&info));
-    /* The stub uses ldr:ro only; a donor granting just ro:1 is not enough. */
+    /* The NRO host uses ldr:ro only; a donor granting just ro:1 is not enough. */
     variant_size = buildSyntheticNpdm(variant, sizeof(variant), host, low,
                                       high, 0u, true, "ro:1");
     assert(npdmInspect(variant, variant_size, &info));
@@ -541,19 +541,19 @@ static void testNcaBuild(void) {
         donor, sizeof(donor), host, 0x0400000000010000ull,
         0x04FFFFFFFFFFF000ull, 0u, true, "ldr:ro");
 
-    uint8_t stub[256];
-    for (size_t i = 0; i < sizeof(stub); i++) {
-        stub[i] = (uint8_t)(i * 37u + 11u);
+    uint8_t nro_host[256];
+    for (size_t i = 0; i < sizeof(nro_host); i++) {
+        nro_host[i] = (uint8_t)(i * 37u + 11u);
     }
-    memcpy(stub, "NSO0", 4u);
+    memcpy(nro_host, "NSO0", 4u);
 
     const uint64_t tid = TITLE_ID_FROM_INDEX(5u);
     uint8_t code_info[NCA_CODE_INFO_BYTES];
     makeCodeInfo(code_info, true);
     NcaTitleInput input;
     memset(&input, 0, sizeof(input));
-    input.main_nso = stub;
-    input.main_nso_len = sizeof(stub);
+    input.main_nso = nro_host;
+    input.main_nso_len = sizeof(nro_host);
     input.donor_npdm = donor;
     input.donor_npdm_len = donor_size;
     input.donor_code_info = code_info;
@@ -607,8 +607,8 @@ static void testNcaBuild(void) {
     parsePfs0(exefs, exefs_size, entries, 4u, &entry_count);
     assert(entry_count == 2u);
     assert(strcmp(entries[0].name, "main") == 0);
-    assert(entries[0].size == sizeof(stub));
-    assert(memcmp(entries[0].data, stub, sizeof(stub)) == 0);
+    assert(entries[0].size == sizeof(nro_host));
+    assert(memcmp(entries[0].data, nro_host, sizeof(nro_host)) == 0);
     assert(strcmp(entries[1].name, "main.npdm") == 0);
     assert(entries[1].size == donor_size);
     NpdmInfo patched_info;
@@ -698,10 +698,10 @@ static void testNcaBuild(void) {
 
     /* Stored-meta signature: the builder's output passes, and altering any
      * structural byte, version or title-id range fails. */
-    const uint64_t adopt_min = NRO_MOUNTER_TITLE_ID_BASE;
+    const uint64_t adopt_min = MOUNTER_TITLE_ID_BASE;
     const uint64_t adopt_max =
-        NRO_MOUNTER_TITLE_ID_BASE +
-        (uint64_t)NRO_MOUNTER_TITLE_ID_COUNT * NRO_MOUNTER_TITLE_ID_STRIDE;
+        MOUNTER_TITLE_ID_BASE +
+        (uint64_t)MOUNTER_TITLE_ID_COUNT * MOUNTER_TITLE_ID_STRIDE;
     uint8_t verified_ids[NCA_COUNT][16];
     assert(ncaVerifyStoredInstallMeta(tid, 0u, adopt_min, adopt_max,
                                       install_meta, sizeof(install_meta),
@@ -779,7 +779,7 @@ static void testIconFallbackAndInvalidTitle(void) {
     const size_t donor_size = buildSyntheticNpdm(
         donor, sizeof(donor), 0x0400E00000100000ull, 0x0400000000010000ull,
         0x04FFFFFFFFFFF000ull, 0u, true, "ldr:ro");
-    const uint8_t stub[8] = {'N', 'S', 'O', '0', 1, 2, 3, 4};
+    const uint8_t nro_host[8] = {'N', 'S', 'O', '0', 1, 2, 3, 4};
     /* Valid donor but title outside its range: no build. */
     uint8_t narrow[0x600];
     const uint64_t narrow_low = 0x0400F00000000000ull;
@@ -791,8 +791,8 @@ static void testIconFallbackAndInvalidTitle(void) {
     makeCodeInfo(code_info, true);
     NcaTitleInput input;
     memset(&input, 0, sizeof(input));
-    input.main_nso = stub;
-    input.main_nso_len = sizeof(stub);
+    input.main_nso = nro_host;
+    input.main_nso_len = sizeof(nro_host);
     input.donor_npdm = donor;
     input.donor_npdm_len = donor_size;
     input.donor_code_info = code_info;
@@ -829,7 +829,11 @@ static void testDonorScan(const char* dir) {
     char path[1024];
     char sub[512];
     char invalid_path[1024];
-    snprintf(sub, sizeof(sub), "%s/nro-mounter", dir);
+    snprintf(sub, sizeof(sub), "%s/switch", dir);
+    assert(mkdir(sub, 0777) == 0);
+    snprintf(sub, sizeof(sub), "%s/switch/sw2-home-tiles", dir);
+    assert(mkdir(sub, 0777) == 0);
+    snprintf(sub, sizeof(sub), "%s/switch/sw2-home-tiles/config", dir);
     assert(mkdir(sub, 0777) == 0);
     snprintf(path, sizeof(path), "%s/donor.npdm", sub);
     assert(writeFileAt(path, donor, donor_size));
@@ -849,15 +853,13 @@ static void testDonorScan(const char* dir) {
     assert(donorAllowsTitleId(&found, TITLE_ID_FROM_INDEX(0u)));
     assert(donorAllowsTitleId(&found, TITLE_ID_FROM_INDEX(1u)));
     assert(!donorAllowsTitleId(&found,
-                               NRO_MOUNTER_TITLE_ID_BASE + 0x1000ull));
+                               MOUNTER_TITLE_ID_BASE + 0x1000ull));
     assert(!donorAllowsTitleId(&found, host));
-    assert(donorTitleBase(&found) == NRO_MOUNTER_TITLE_ID_BASE);
+    assert(donorTitleBase(&found) == MOUNTER_TITLE_ID_BASE);
 
     /* Remove the explicit donor and use the SeedSwap host layout instead. */
     assert(remove(path) == 0);
     assert(!donorLoadCached(dir, &found));
-    snprintf(sub, sizeof(sub), "%s/switch", dir);
-    assert(mkdir(sub, 0777) == 0);
     snprintf(sub, sizeof(sub), "%s/switch/seedswap", dir);
     assert(mkdir(sub, 0777) == 0);
     snprintf(sub, sizeof(sub), "%s/switch/seedswap/hosts", dir);
@@ -887,7 +889,7 @@ static void testDonorScan(const char* dir) {
     const size_t narrow_size =
         buildSyntheticNpdm(narrow, sizeof(narrow), host, narrow_low,
                            narrow_high, 0u, true, "ldr:ro");
-    snprintf(sub, sizeof(sub), "%s/nro-mounter", dir);
+    snprintf(sub, sizeof(sub), "%s/switch/sw2-home-tiles/config", dir);
     snprintf(path, sizeof(path), "%s/donor.npdm", sub);
     assert(writeFileAt(path, narrow, narrow_size));
     assert(donorScan(dir, &found));
@@ -998,7 +1000,7 @@ static void testTicket(void) {
 }
 
 int main(void) {
-    char directory[] = "/tmp/nro-mounter-test-XXXXXX";
+    char directory[] = "/tmp/home-tiles-test-XXXXXX";
     assert(mkdtemp(directory) != NULL);
     testSha256();
     testNaming();

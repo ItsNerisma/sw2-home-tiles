@@ -18,19 +18,20 @@ typedef struct {
     char path[DONOR_PATH_CAP];
 } DonorNpdm;
 
-/* Loads only the cached donor at <sd_root>/nro-mounter/donor.npdm (with its
- * sibling codeinfo.bin). The runtime tries this first so later boots do not
+/* Loads only the cached donor at
+ * <sd_root>/switch/sw2-home-tiles/config/donor.npdm (with its sibling
+ * codeinfo.bin). The runtime tries this first so later boots do not
  * need the installed-donor scan or the ES/ticket setup. */
 bool donorLoadCached(const char* sd_root, DonorNpdm* out);
 
 /* Scans the SD layout for an Application NPDM that grants fsp-srv: explicit
- * /nro-mounter/donor.npdm, SeedSwap host folders and sw2-nro-forwarder
- * fallbacks. `sd_root` ends with ':' (sdmc:) or is a host directory used by
+ * /switch/sw2-home-tiles/config/donor.npdm, SeedSwap host folders and
+ * sw2-nro-forwarder fallbacks. `sd_root` ends with ':' (sdmc:) or is a host directory used by
  * tests. The runtime uses this after donorLoadCached() and an installed
  * application scan both fail. */
 bool donorScan(const char* sd_root, DonorNpdm* out);
 
-/* Saves an installed donor to <sd_root>/nro-mounter/donor.npdm and
+/* Saves an installed donor to <sd_root>/switch/sw2-home-tiles/config/donor.npdm and
  * codeinfo.bin, the layout donorScan() reads, so later runs need neither the
  * FS patch nor a ticket lookup to recover the donor. */
 bool donorWriteSd(const char* sd_root, const DonorNpdm* donor);

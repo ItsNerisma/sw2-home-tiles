@@ -116,11 +116,34 @@ bool titlePathStem(const char* path, char out[NRO_TITLE_PATH_MAX]) {
     return true;
 }
 
+bool titlePathNsoName(const char* path, char out[NRO_TITLE_PATH_MAX]) {
+    if (!titlePathStem(path, out)) {
+        return false;
+    }
+    if (!titlePathEquals(out, "homebrew") && !titlePathEquals(out, "main")) {
+        return true;
+    }
+    const char* slash = strrchr(path, '/');
+    if (!slash || slash == path) {
+        return true;
+    }
+    const char* parent = slash;
+    while (parent > path && parent[-1] != '/') {
+        parent--;
+    }
+    const size_t length = (size_t)(slash - parent);
+    if (length > 0u && length < NRO_TITLE_PATH_MAX) {
+        memcpy(out, parent, length);
+        out[length] = '\0';
+    }
+    return true;
+}
+
 bool titlePathToFs(const char* sd_path, char* out, size_t cap) {
     if (!sd_path || !out || cap == 0u) {
         return false;
     }
-    const int written = snprintf(out, cap, "%s%s", NRO_MOUNTER_SD_PREFIX,
+    const int written = snprintf(out, cap, "%s%s", MOUNTER_SD_PREFIX,
                                  sd_path);
     return written > 0 && (size_t)written < cap;
 }
@@ -153,49 +176,6 @@ static bool pathFieldValid(const char* path, size_t length) {
         return false;
     }
     return !containsForbidden(path, length, '\t', '\0');
-}
-
-TitleEntryResult titleEntryParseLine(const char* line, size_t length,
-                                     char out_path[NRO_TITLE_PATH_MAX]) {
-    if (!line || !out_path) {
-        return TITLE_LINE_CONTROL;
-    }
-    size_t start = 0u;
-    size_t end = length;
-    while (start < end && (line[start] == ' ' || line[start] == '\t' ||
-                           line[start] == '\r')) {
-        start++;
-    }
-    while (end > start && (line[end - 1u] == ' ' ||
-                           line[end - 1u] == '\t' ||
-                           line[end - 1u] == '\r')) {
-        end--;
-    }
-    const size_t trimmed = end - start;
-    if (trimmed == 0u || line[start] == '#') {
-        return TITLE_LINE_SKIP;
-    }
-    for (size_t i = 0; i < trimmed; i++) {
-        if (line[start + i] == '\t') {
-            return TITLE_LINE_TAB;
-        }
-        if (line[start + i] == '\0' || line[start + i] == '\r' ||
-            line[start + i] == '\n') {
-            return TITLE_LINE_CONTROL;
-        }
-    }
-    if (trimmed >= NRO_TITLE_PATH_MAX) {
-        return TITLE_LINE_TOO_LONG;
-    }
-    if (line[start] != '/') {
-        return TITLE_LINE_RELATIVE;
-    }
-    memcpy(out_path, line + start, trimmed);
-    out_path[trimmed] = '\0';
-    if (!titlePathIsNro(out_path) && !titlePathIsNso(out_path)) {
-        return TITLE_LINE_EXTENSION;
-    }
-    return TITLE_LINE_OK;
 }
 
 TitleIdLineResult titleIdRecordParseLine(const char* line, size_t length,

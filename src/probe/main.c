@@ -12,7 +12,7 @@
  */
 
 #include "../mounter/boot.h"
-#include "../log.h"
+#include "sw2log.h"
 
 #include <stdio.h>
 #include <string.h>

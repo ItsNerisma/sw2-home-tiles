@@ -28,7 +28,7 @@ typedef struct {
     bool incomplete;
     /* True for a listed title id in [id_min, id_max) whose meta could not be
      * read; the index is relative to id_min. */
-    bool unreadable[NRO_MOUNTER_TITLE_ID_COUNT];
+    bool unreadable[MOUNTER_TITLE_ID_COUNT];
 } RegistryListReport;
 
 /* Lists installed Application metas in [id_min, id_max) on SdCard then
@@ -53,6 +53,16 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
 bool registryRemoveTitle(uint64_t title_id,
                          const RegisteredTitleInfo* info, char* err,
                          size_t err_cap);
+
+typedef enum {
+    REGISTRY_TITLE_INSTALLED = 0,
+    REGISTRY_TITLE_DELETED, /* meta or a content is gone */
+    REGISTRY_TITLE_UNKNOWN, /* the storage cannot be queried */
+} RegistryPresence;
+
+/* Checks that what registryRegisterTitle wrote is still installed. */
+RegistryPresence registryCheckTitle(uint64_t title_id,
+                                    const RegisteredTitleInfo* info);
 
 /* Diagnostic only: logs the NCM content meta, NS application record and
  * application control data (NACP + icon) for one installed title. */
