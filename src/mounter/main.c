@@ -1,5 +1,5 @@
 #include "boot.h"
-#include "../shared/nro_path.h"
+#include "../shared/title_files.h"
 #include "donor.h"
 #include "fs_patch.h"
 #include "hook.h"
@@ -114,7 +114,7 @@ int main(void) {
     syncAdoptInstalled();
     const u64 t_init = armGetSystemTick();
 
-    logLine("mounter: SD mounted, scanning %s", NRO_MOUNTER_DIR);
+    logLine("mounter: SD mounted, reading %s", NRO_MOUNTER_TITLES_PATH);
     syncPoll();
     const size_t mounted = syncMountedCount();
     logLine("mounter: %zu title(s) registered", mounted);

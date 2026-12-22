@@ -11,7 +11,7 @@ bool syncInitialize(const DonorNpdm* donor);
  * before the first syncPoll(). */
 void syncAdoptInstalled(void);
 void syncPoll(void);
-/* Unmounts every registered title and stops further rescans. Used for a
+/* Unmounts every registered title and stops further polls. Used for a
  * normal console shutdown, before PSC is allowed to power off. */
 void syncUnmountAll(void);
 size_t syncMountedCount(void);

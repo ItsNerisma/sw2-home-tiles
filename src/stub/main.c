@@ -1,14 +1,13 @@
 /*
  * Generic forwarder stub embedded in every mounted NCA's ExeFS.
  *
- * Derives its target NRO from the title id of its own patched NPDM
- * (/nro-mounter/<title-id>.nro), maps it into this Application process through
- * ldr:ro, and calls its homebrew ABI entry point. The mounter sets FS policy
- * bit 63 before StartProcess so the stub can open the SD card; the NPDM donor
- * supplies ldr:ro/fsp-srv.
+ * Looks up the path bound to its own program id in /nro-mounter/ids.txt,
+ * maps that NRO into this Application process through ldr:ro, and calls its
+ * homebrew ABI entry point. The mounter sets FS policy bit 63 before
+ * StartProcess so the stub can open the SD card; the NPDM donor supplies
+ * ldr:ro/fsp-srv.
  */
-#include "../shared/nro_path.h"
-#include "../shared/title_id.h"
+#include "../shared/title_files.h"
 #include "log.h"
 
 #include <fcntl.h>
@@ -26,7 +25,7 @@
 #define NRO_STACK_BYTES 0x100000u
 #define NRO_HEAP_RESERVE_BYTES 0x200000u
 #define NRO_HEAP_STEP_BYTES 0x100000u
-#define NRO_ARGV_BYTES 256u
+#define NRO_ARGV_BYTES NRO_TITLE_FS_PATH_MAX
 #define STUB_HOS_VERSION MAKEHOSVERSION(23, 0, 1)
 
 u32 __nx_applet_type = AppletType_Application;
@@ -80,6 +79,18 @@ static bool pageAligned(u64 size) {
 
 static void stubLog(const char* message) {
     logLine("stub: %s", message);
+}
+
+static const char* lookupResultName(TitleIdLookupResult result) {
+    switch (result) {
+    case TITLE_ID_LOOKUP_FOUND:
+        return "found";
+    case TITLE_ID_LOOKUP_NOT_FOUND:
+        return "not found";
+    case TITLE_ID_LOOKUP_UNREADABLE:
+        return "unreadable";
+    }
+    return "unknown";
 }
 
 typedef struct {
@@ -170,12 +181,6 @@ int main(void) {
         stubLog("cannot read own program id");
         return 1;
     }
-    char path[NRO_MOUNTER_PATH_CAP];
-    if (!nroPathForTitleId(program_id, path, sizeof(path))) {
-        stubLog("cannot derive NRO path from program id");
-        return 2;
-    }
-
     rc = smInitialize();
     if (R_FAILED(rc)) {
         stubLog("smInitialize failed");
@@ -190,6 +195,37 @@ int main(void) {
     if (R_FAILED(rc)) {
         stubLog("fsdevMountSdmc failed (FS policy bit 63 missing?)");
         return 5;
+    }
+
+    char sd_path[NRO_TITLE_PATH_MAX];
+    TitleIdLookupTrace lookup_trace;
+    const TitleIdLookupResult lookup = titleIdLookupPathWithFallback(
+        NRO_MOUNTER_IDS_PATH, NRO_MOUNTER_IDS_TMP_PATH, program_id, sd_path,
+        &lookup_trace);
+    if (lookup != TITLE_ID_LOOKUP_FOUND) {
+        logLine("stub: program id 0x%016llx lookup failed: %s: %s; %s: %s",
+                (unsigned long long)program_id, NRO_MOUNTER_IDS_PATH,
+                lookupResultName(lookup_trace.ids_result),
+                NRO_MOUNTER_IDS_TMP_PATH,
+                lookup_trace.tmp_read
+                    ? lookupResultName(lookup_trace.tmp_result)
+                    : "not read");
+        return 2;
+    }
+    if (lookup_trace.tmp_read) {
+        logLine("stub: program id 0x%016llx found in %s (%s: %s)",
+                (unsigned long long)program_id, NRO_MOUNTER_IDS_TMP_PATH,
+                NRO_MOUNTER_IDS_PATH,
+                lookupResultName(lookup_trace.ids_result));
+    }
+    if (!titlePathIsNro(sd_path)) {
+        logLine("stub: ids.txt path %s is not an .nro", sd_path);
+        return 2;
+    }
+    char path[NRO_TITLE_FS_PATH_MAX];
+    if (!titlePathToFs(sd_path, path, sizeof(path))) {
+        logLine("stub: ids.txt path is too long");
+        return 2;
     }
 
     int fd = open(path, O_RDONLY);

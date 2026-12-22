@@ -35,16 +35,18 @@ MONTER_C_SOURCES := \
     src/mounter/registry.c \
     src/mounter/fs_endpoint.c \
     src/mounter/hook.c \
+    src/mounter/titles.c \
     src/mounter/sync.c \
     src/mounter/default_icon.c \
+    src/shared/title_files.c \
     src/shared/sha256.c
 MONTER_OBJECTS := \
     $(patsubst src/%.c,$(BUILD)/obj/%.o,$(MONTER_C_SOURCES)) \
     $(BUILD)/obj/mounter/stub_blob.o
-STUB_C_SOURCES := src/stub/main.c src/log.c
+STUB_C_SOURCES := src/stub/main.c src/log.c src/shared/title_files.c
 STUB_OBJECTS := \
     $(BUILD)/obj/stub/main.o $(BUILD)/obj/stub/log.o \
-    $(BUILD)/obj/stub/nro_entry.o
+    $(BUILD)/obj/stub/nro_entry.o $(BUILD)/obj/shared/title_files.o
 PROBE_C_SOURCES := \
     src/probe/aci0.c \
     src/mounter/boot.c \
@@ -153,30 +155,41 @@ TEST_SOURCES := \
     src/mounter/fs_patch_code.c \
     src/mounter/donor.c \
     src/mounter/ticket.c \
-    src/mounter/default_icon.c
+    src/mounter/default_icon.c \
+    src/shared/title_files.c
 SYNC_TEST_SOURCES := \
     tests/test_sync.c \
     tests/stub_blob_host.c \
     src/shared/sha256.c \
+    src/shared/title_files.c \
     src/mounter/nro.c \
     src/mounter/nso.c \
     src/mounter/npdm.c \
     src/mounter/nca.c \
     src/mounter/donor.c \
     src/mounter/default_icon.c \
+    src/mounter/titles.c \
     src/log.c \
     src/mounter/sync.c
+TITLES_TEST_SOURCES := \
+    tests/test_titles.c \
+    src/shared/title_files.c
 
 $(BUILD)/test_formats: $(TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(TEST_SOURCES) -o $@
 
+$(BUILD)/test_titles: $(TITLES_TEST_SOURCES) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) $(TITLES_TEST_SOURCES) -o $@
+
 $(BUILD)/test_sync: $(SYNC_TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(HOST_CC) $(HOST_CFLAGS) -DNRO_MOUNTER_DIR='"/tmp/nro-mounter-sync/nro-mounter"' $(SYNC_TEST_SOURCES) -o $@
+	$(HOST_CC) $(HOST_CFLAGS) -DNRO_MOUNTER_DIR='"/tmp/nro-mounter-sync/nro-mounter"' -DNRO_MOUNTER_SD_PREFIX='"/tmp/nro-mounter-sync"' $(SYNC_TEST_SOURCES) -o $@
 
-test: $(BUILD)/test_formats $(BUILD)/test_sync
+test: $(BUILD)/test_formats $(BUILD)/test_sync $(BUILD)/test_titles
 	./$(BUILD)/test_formats
+	./$(BUILD)/test_titles
 	./$(BUILD)/test_sync
 
 clean:

@@ -18,8 +18,8 @@
 #include "mounter/nso.h"
 #include "mounter/ticket.h"
 #include "shared/nca_mark.h"
-#include "shared/nro_path.h"
 #include "shared/sha256.h"
+#include "shared/title_files.h"
 #include "shared/title_id.h"
 
 static uint32_t readLe32(const uint8_t* p) {
@@ -75,23 +75,26 @@ static void testNaming(void) {
     assert(titleIdParse16("0400F00000006000", 16u, &parsed));
     assert(parsed == TITLE_ID_FROM_INDEX(3u));
 
-    char path[NRO_MOUNTER_PATH_CAP];
-    assert(nroPathForTitleId(TITLE_ID_FROM_INDEX(0u), path, sizeof(path)));
-    assert(strcmp(path, "sdmc:/nro-mounter/0400f00000000000.nro") == 0);
-    assert(nroFileNameToTitleId("0400f00000000000.nro", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(0u));
-    assert(nroFileNameToTitleId("0400F00000002000.NRO", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(1u));
-    assert(!nroFileNameToTitleId("foo.nro", &parsed));
-    assert(!nroFileNameToTitleId("0400f00000000000.txt", &parsed));
-    assert(nsoFileNameToTitleId("0400f00000000000.nso", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(0u));
-    assert(nsoFileNameToTitleId("0400F00000004000.NSO", &parsed));
-    assert(parsed == TITLE_ID_FROM_INDEX(2u));
-    assert(!nsoFileNameToTitleId("0400f00000000000.nro", &parsed));
-    assert(!nroFileNameToTitleId("0400f00000000000.nso", &parsed));
-    assert(nroFileNameEndsWithNso("app.nso"));
-    assert(!nroFileNameEndsWithNso("app.nro"));
+    assert(titlePathIsNro("app.nro"));
+    assert(titlePathIsNro("APP.NRO"));
+    assert(!titlePathIsNro("app.nso"));
+    assert(!titlePathIsNro("nro"));
+    assert(titlePathIsNso("app.nso"));
+    assert(titlePathIsNso("APP.NSO"));
+    assert(!titlePathIsNso("app.nro"));
+    assert(titlePathEquals("/switch/App.NRO", "/SWITCH/app.nro"));
+    assert(!titlePathEquals("/switch/a.nro", "/switch/b.nro"));
+
+    char stem[NRO_TITLE_PATH_MAX];
+    assert(titlePathStem("/switch/webfile/WebFile.NRO", stem));
+    assert(strcmp(stem, "WebFile") == 0);
+    assert(titlePathStem("/switch/plain", stem));
+    assert(strcmp(stem, "plain") == 0);
+
+    char fs_path[NRO_TITLE_FS_PATH_MAX];
+    assert(titlePathToFs("/switch/webfile/webfile.nro", fs_path,
+                         sizeof(fs_path)));
+    assert(strcmp(fs_path, "sdmc:/switch/webfile/webfile.nro") == 0);
     printf("[PASS] naming\n");
 }
 

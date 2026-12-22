@@ -1,7 +1,7 @@
 #include "boot.h"
 
 #include "log.h"
-#include "../shared/nro_path.h"
+#include "../shared/title_files.h"
 
 #include <stdio.h>
 #include <string.h>

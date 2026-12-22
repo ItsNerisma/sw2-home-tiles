@@ -456,7 +456,8 @@ static void recordMounterCandidate(NcmContentMetaDatabase* db,
                                    const NcmContentMetaKey* key,
                                    uint8_t storage_id, uint64_t id_min,
                                    uint64_t id_max, MounterTitleRecord* out,
-                                   size_t max, size_t* count) {
+                                   size_t max, size_t* count,
+                                   RegistryListReport* report) {
     if (key->id < id_min || key->id >= id_max) {
         return;
     }
@@ -478,6 +479,13 @@ static void recordMounterCandidate(NcmContentMetaDatabase* db,
                 "0x%x; left untouched",
                 (unsigned long long)key->id, (unsigned)storage_id,
                 (unsigned)rc);
+        if (report) {
+            report->incomplete = true;
+            const int index = titleIdIndexFor(id_min, key->id);
+            if (index >= 0) {
+                report->unreadable[index] = true;
+            }
+        }
         return;
     }
     uint8_t content_ids[NCA_COUNT][16];
@@ -509,7 +517,8 @@ static void recordMounterCandidate(NcmContentMetaDatabase* db,
 static void listMounterTitlesRange(NcmContentMetaDatabase* db,
                                    uint8_t storage_id, uint64_t id_min,
                                    uint64_t id_max, MounterTitleRecord* out,
-                                   size_t max, size_t* count) {
+                                   size_t max, size_t* count,
+                                   RegistryListReport* report) {
     uint64_t cursor = id_min;
     while (cursor < id_max) {
         s32 total = 0;
@@ -522,12 +531,21 @@ static void listMounterTitlesRange(NcmContentMetaDatabase* db,
             logLine("registry: list on storage %u failed: 0x%x; titles left "
                     "untouched",
                     (unsigned)storage_id, (unsigned)rc);
+            if (report) {
+                report->incomplete = true;
+            }
             return;
         }
         if (written <= 0) {
             break;
         }
         if (written > (s32)REGISTRY_LIST_PAGE_KEYS) {
+            logLine("registry: list on storage %u returned %d keys, more "
+                    "than requested; treating the listing as incomplete",
+                    (unsigned)storage_id, (int)written);
+            if (report) {
+                report->incomplete = true;
+            }
             written = (s32)REGISTRY_LIST_PAGE_KEYS;
         }
         uint64_t next_cursor = cursor;
@@ -535,13 +553,19 @@ static void listMounterTitlesRange(NcmContentMetaDatabase* db,
             const NcmContentMetaKey* key = &g_list_keys[i];
             if (key->id >= cursor && key->id < id_max) {
                 recordMounterCandidate(db, key, storage_id, id_min, id_max,
-                                       out, max, count);
+                                       out, max, count, report);
             }
             if (key->id >= cursor && key->id + 1u > next_cursor) {
                 next_cursor = key->id + 1u;
             }
         }
         if (next_cursor <= cursor) {
+            logLine("registry: list pagination on storage %u made no "
+                    "progress; treating the listing as incomplete",
+                    (unsigned)storage_id);
+            if (report) {
+                report->incomplete = true;
+            }
             break;
         }
         cursor = next_cursor;
@@ -552,7 +576,8 @@ static void listMounterTitlesRange(NcmContentMetaDatabase* db,
 }
 
 size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
-                                 MounterTitleRecord* out, size_t max) {
+                                 MounterTitleRecord* out, size_t max,
+                                 RegistryListReport* report) {
     if (!out || max == 0u || id_min >= id_max) {
         return 0;
     }
@@ -579,7 +604,7 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
             continue;
         }
         listMounterTitlesRange(&db, (uint8_t)storage_id, id_min, id_max, out,
-                               max, &count);
+                               max, &count, report);
         ncmContentMetaDatabaseClose(&db);
     }
     return count;
