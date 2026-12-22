@@ -47,6 +47,8 @@ static size_t g_register_attempts;
 static size_t g_refresh_calls;
 static size_t g_refresh_last_count;
 static uint64_t g_refresh_last_ids[64];
+static uint64_t g_retracted[64];
+static size_t g_retract_count;
 
 bool registryInitialize(void) {
     return true;
@@ -134,11 +136,21 @@ void registryRefreshMenu(const uint64_t* title_ids, size_t count) {
     }
 }
 
+bool registryRetractTile(uint64_t title_id, char* err, size_t err_cap) {
+    if (err_cap > 0u) {
+        err[0] = '\0';
+    }
+    assert(g_retract_count < 64u);
+    g_retracted[g_retract_count++] = title_id;
+    return true;
+}
+
 static void resetMocks(void) {
     g_register_fails = false;
     g_register_attempts = 0u;
     g_refresh_calls = 0u;
     g_refresh_last_count = 0u;
+    g_retract_count = 0u;
     g_register_count = 0u;
     g_remove_count = 0u;
     g_installed_record_count = 0u;
@@ -836,10 +848,12 @@ static void testShutdown(void) {
     assert(syncMountedCount() == 2u);
     syncUnmountAll();
     assert(syncMountedCount() == 0u);
-    assert(g_remove_count == 2u);
+    /* Shutdown retracts the records but keeps the contents: no full delete. */
+    assert(g_retract_count == 2u);
+    assert(g_remove_count == 0u);
     pollOnce();
     assert(g_register_count == 2u);
-    printf("[PASS] shutdown\n");
+    printf("[PASS] shutdown retracts tiles and keeps contents\n");
 }
 
 static void assertMountedIds(uint64_t first, uint64_t second) {

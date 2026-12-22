@@ -162,6 +162,21 @@ static bool removeRegistration(uint64_t title_id, MountedEntry* entry) {
     return true;
 }
 
+/* Shutdown retract: drop the Home Menu record but keep the installed
+ * contents, so the next boot re-registers the tile without rebuilding. */
+static bool retractTile(uint64_t title_id, MountedEntry* entry) {
+    char err[256];
+    if (!registryRetractTile(title_id, err, sizeof(err))) {
+        logLine("sync: retract of 0x%016llx failed: %s",
+                (unsigned long long)title_id, err);
+        return false;
+    }
+    entry->has_registration = false;
+    logLine("sync: retracted 0x%016llx (contents kept)",
+            (unsigned long long)title_id);
+    return true;
+}
+
 static void reconcileRemovals(void) {
     for (size_t i = g_entry_count; i > 0u; i--) {
         MountedEntry* entry = &g_entries[i - 1u];
@@ -609,13 +624,13 @@ void syncUnmountAll(void) {
             unmounted++;
             continue;
         }
-        if (!removeRegistration(entry->title_id, entry)) {
+        if (!retractTile(entry->title_id, entry)) {
             continue;
         }
         removeEntryAt(i - 1u);
         unmounted++;
     }
-    logLine("sync: shutdown unmounted %zu of %zu title(s)", unmounted,
+    logLine("sync: shutdown retracted %zu of %zu title(s)", unmounted,
             initial);
 }
 

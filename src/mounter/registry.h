@@ -59,6 +59,12 @@ bool registryRemoveTitle(uint64_t title_id,
  * time instead of after every title. */
 void registryRefreshMenu(const uint64_t* title_ids, size_t count);
 
+/* Retracts a title's Home Menu record while keeping its installed contents
+ * (meta and NCAs) on storage. The tile disappears, but the next boot adopts
+ * the kept contents and re-registers it without rebuilding the NCAs. Used at
+ * a clean shutdown. */
+bool registryRetractTile(uint64_t title_id, char* err, size_t err_cap);
+
 typedef enum {
     REGISTRY_TITLE_INSTALLED = 0,
     REGISTRY_TITLE_DELETED, /* meta or a content is gone */

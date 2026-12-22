@@ -186,6 +186,23 @@ void registryRefreshMenu(const uint64_t* title_ids, size_t count) {
     }
 }
 
+bool registryRetractTile(uint64_t title_id, char* err, size_t err_cap) {
+    if (!g_app_manager_ready) {
+        setError(err, err_cap, "registry not initialized");
+        return false;
+    }
+    /* Only the NS record is removed: the meta and NCAs stay installed so the
+     * next boot adopts them. DeleteApplicationCompletely and the NCM content
+     * deletes are deliberately skipped. */
+    const Result rc = deleteApplicationRecord(title_id);
+    if (R_FAILED(rc)) {
+        setError(err, err_cap, "DeleteApplicationRecord failed: 0x%x",
+                 (unsigned)rc);
+        return false;
+    }
+    return true;
+}
+
 typedef struct {
     NcmContentStorage content_storage;
     NcmContentMetaDatabase meta_database;

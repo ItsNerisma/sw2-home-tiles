@@ -238,9 +238,11 @@ entry while they are installed.
    or as soon as the file changes. A moved file is briefly unmounted until it is seen stable at
    its new path.
 9. A `psc:m` power-management module receives PSC state requests. On
-   `ReadyShutdown` it unmounts every mounted title before acknowledging, so a
-   normal console shutdown leaves no tiles behind; sleep only acknowledges the
-   request and keeps the tiles mounted.
+   `ReadyShutdown` it retracts every mounted title's Home Menu record before
+   acknowledging, so a normal console shutdown leaves no tiles behind. The
+   installed contents (meta and NCAs) are kept, so the next boot adopts them
+   and re-registers each tile without rebuilding its NCAs. Sleep only
+   acknowledges the request and keeps the tiles mounted.
 
 ## Known limits
 
@@ -258,7 +260,10 @@ entry while they are installed.
   NS deletion commands are assumed identical to the registration commands.
   The unmount path and PSC shutdown hook are console-qualified for the cases
   listed under Status as of 2026-12-21; a live Home Menu refresh after an
-  unmount and sleep behavior remain unverified.
+  unmount and sleep behavior remain unverified. Keeping a title's contents
+  across a clean shutdown so the next boot re-registers it without rebuilding
+  is new and not yet console-qualified: if the system drops the kept contents,
+  adoption falls back to a full rebuild.
 - The NRO host loads one NRO per launch and does not implement the homebrew
   `NextLoadPath` chain (so `envSetNextLoad` is unavailable inside the target).
 - The RO server binds one `ldr:ro` session per PID and refuses a second
