@@ -697,6 +697,11 @@ static void scanFiles(void) {
     g_entry_count = g_candidate_entry_count;
 }
 
+static const char* pathBaseName(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
 static void loadHidden(void) {
     bool found[MOUNTER_TITLE_ID_COUNT];
     memset(found, 0, sizeof(found));
@@ -717,13 +722,28 @@ static void loadHidden(void) {
         if (!item) {
             break;
         }
+        /* A marker is named with the 16-digit title id or with the
+         * homebrew's file name. A name marker hides every matching file,
+         * including one in a subfolder. */
         uint64_t title_id = 0;
-        if (!titleIdParse16(item->d_name, strlen(item->d_name), &title_id)) {
+        if (titleIdParse16(item->d_name, strlen(item->d_name), &title_id)) {
+            const int index = titleIdIndexFor(g_title_base, title_id);
+            if (index >= 0) {
+                found[index] = true;
+            }
             continue;
         }
-        const int index = titleIdIndexFor(g_title_base, title_id);
-        if (index >= 0) {
-            found[index] = true;
+        for (size_t i = 0; i < g_entry_count; i++) {
+            const TitleEntry* entry = &g_entries[i];
+            if (!entry->has_title_id ||
+                strcasecmp(item->d_name, pathBaseName(entry->path)) != 0) {
+                continue;
+            }
+            const int index =
+                titleIdIndexFor(g_title_base, entry->title_id);
+            if (index >= 0) {
+                found[index] = true;
+            }
         }
     }
     const bool complete = errno == 0;

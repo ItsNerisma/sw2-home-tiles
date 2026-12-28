@@ -40,7 +40,9 @@ The plugin scans at startup and every five seconds after that. It waits for two 
 | Launch an app | Select its tile on HOME. Keep the NRO on the SD card. |
 | Update an app | Close it, then replace the file at the same path. |
 | Remove a tile | Close the app and move its file outside `/switch`. Move it back to restore the tile. |
-| Hide a tile without moving the app | Find its ID in `/switch/sw2-home-tiles/config/ids.txt`. Create an empty file named with that 16-digit ID inside `/switch/sw2-home-tiles/config/hidden/`. Delete the empty file to show the tile again. |
+| Hide a tile without moving the app | Create an empty file in `/switch/sw2-home-tiles/config/hidden/` named after the homebrew, for example `Example.nro`. Delete the marker to show the tile again. |
+
+A name marker hides every homebrew with that file name, including one in a subfolder. The older markers named with the 16-digit ID from `ids.txt` still work.
 
 Removing an NRO hides its tile but leaves the installed content on the console. Removing an NSO also removes its installed content. Back up `ids.txt` before changing your setup so you keep the link between apps and tiles.
 
@@ -73,7 +75,6 @@ make kaihen
 ## Credits
 
 - [sw2-nro-forwarder](https://github.com/ImDella/sw2-nro-forwarder) (GPL-2.0): Switch 2 file formats and NPDM handling.
-- [CivSwitchNativeLoader](https://github.com/ItsNerisma/CivSwitchNativeLoader) (MIT): loader integration for the legacy build.
 
 ## License
 

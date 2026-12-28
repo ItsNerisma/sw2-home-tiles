@@ -698,6 +698,16 @@ static void testAttributionRules(void) {
     pollTwice();
     assert(g_register_count == 3u);
     assert(g_registered[2] == TITLE_ID_FROM_INDEX(0u));
+
+    /* A marker named after the file hides it without an id lookup. */
+    writeText(MOUNTER_HIDDEN_DIR "/ALPHA.NRO", "");
+    pollOnce();
+    assert(g_remove_count == 3u);
+    assert(syncMountedCount() == 0u);
+    assert(remove(MOUNTER_HIDDEN_DIR "/ALPHA.NRO") == 0);
+    pollOnce();
+    assert(g_register_count == 4u);
+    assert(g_registered[3] == TITLE_ID_FROM_INDEX(0u));
     printf("[PASS] hidden or deleted file keeps its id\n");
 }
 
