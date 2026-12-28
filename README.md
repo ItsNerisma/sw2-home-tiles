@@ -44,13 +44,15 @@ The plugin scans at startup and every five seconds after that. It waits for two 
 
 Removing an NRO hides its tile but leaves the installed content on the console. Removing an NSO also removes its installed content. Back up `ids.txt` before changing your setup so you keep the link between apps and tiles.
 
+A normal console shutdown removes the tiles the plugin added. The installed content stays on the console, and the tiles return the next time the plugin starts.
+
 ## Troubleshooting
 
 **One app is missing.** Check the folder depth. The plugin skips `/switch/Tools/Example/Example.nro` and does not support system modules. Close the app before replacing or removing it.
 
 **No new tiles appear.** The plugin needs a compatible installed application to create new tiles. Finding an app in `ids.txt` only means the scanner saw it, not that installation succeeded.
 
-**Tiles disappeared after stopping the plugin.** A clean stop hides the tiles it manages. They can return the next time it starts. Always close the running app before stopping or updating the plugin.
+**Tiles disappeared after a shutdown or plugin stop.** A normal shutdown or clean plugin stop removes the tiles it manages. They return the next time the plugin starts. Always close the running app before stopping or updating the plugin.
 
 **Reporting a problem?** Include the firmware version, kaiHEN version, file type and a description of what happened. Do not upload raw logs from `/switch/sw2-home-tiles/logs/` or the contents of `config/`. They can contain private keys, license data and console-specific files.
 
