@@ -2,6 +2,7 @@
 
 #include "sw2log.h"
 #include "ticket.h"
+#include "../shared/title_files.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +60,7 @@
 #define TICKET_LIST_READ_BYTES 0x4000u
 #define TICKET_LIST_LOG_LIMIT 8u
 
-#define TICKET_DUMP_DIR "/switch/sw2-home-tiles/config/ticket-dump"
+#define TICKET_DUMP_DIR MOUNTER_SD_PREFIX MOUNTER_CONFIG_PATH "/ticket-dump"
 #define TICKET_LIST_DUMP_PATH TICKET_DUMP_DIR "/00e1-ticket_list.bin"
 
 typedef struct {
@@ -91,11 +92,16 @@ typedef struct {
 } WalkState;
 
 static _Alignas(0x1000) u8 g_record[TICKET_RECORD_BYTES];
-static _Alignas(0x1000) u8 g_slots[TICKET_READ_BYTES];
+static _Alignas(0x1000) u8 g_slots[TICKET_SLOT_BYTES];
 static _Alignas(0x1000) u8 g_list_chunk[TICKET_LIST_READ_BYTES];
-static u8* g_list;
+/* Slot indices of non-empty ticket_list.bin entries. The list has 16000
+ * entries; keeping the indices costs 32 KiB instead of caching the full
+ * 512 KiB list and a 16000-entry ticket array in the plugin's small heap. */
+static u16 g_ticket_slots[TICKET_LIST_ENTRIES];
 static CachedTicket* g_cache;
 static u32 g_cache_count;
+_Static_assert(TICKET_LIST_ENTRIES <= 0xffffu,
+               "ticket list indices must fit in u16");
 static CachedLicense g_licenses[LICENSE_MAX_PARSED];
 static u32 g_license_count;
 static bool g_license_store_done;
@@ -151,21 +157,6 @@ static bool readFileAt(FsFile* file, s64 offset, u8* out, size_t size) {
     return true;
 }
 
-static void dumpTicketList(void) {
-    (void)mkdir(TICKET_DUMP_DIR, 0777);
-    FILE* file = fopen(TICKET_LIST_DUMP_PATH, "wb");
-    if (!file) {
-        logLine("mounter: ticket list dump failed");
-        return;
-    }
-    const bool ok = fwrite(g_list, 1u, TICKET_LIST_BYTES, file) ==
-                    TICKET_LIST_BYTES;
-    fclose(file);
-    if (!ok) {
-        logLine("mounter: ticket list dump short write");
-    }
-}
-
 static bool loadTicketStore(FsFileSystem* fsys) {
     FsFile list_file;
     Result rc = fsFsOpenFile(fsys, TICKET_LIST_FILE, FsOpenMode_Read,
@@ -182,42 +173,71 @@ static bool loadTicketStore(FsFileSystem* fsys) {
         fsFileClose(&list_file);
         return false;
     }
-    for (u32 off = 0; off < TICKET_LIST_BYTES;
+
+    (void)mkdir(TICKET_DUMP_DIR, 0777);
+    FILE* list_dump = fopen(TICKET_LIST_DUMP_PATH, "wb");
+    if (!list_dump) {
+        logLine("mounter: ticket list dump failed");
+    }
+    u32 slots = 0;
+    bool terminated = false;
+    for (u32 off = 0; off < TICKET_LIST_BYTES && !terminated;
          off += TICKET_LIST_READ_BYTES) {
         const size_t chunk = TICKET_LIST_BYTES - off < TICKET_LIST_READ_BYTES
                                  ? TICKET_LIST_BYTES - off
                                  : TICKET_LIST_READ_BYTES;
         if (!readFileAt(&list_file, off, g_list_chunk, chunk)) {
+            if (list_dump) {
+                fclose(list_dump);
+            }
             fsFileClose(&list_file);
             return false;
         }
-        memcpy(g_list + off, g_list_chunk, chunk);
-    }
-    fsFileClose(&list_file);
-    dumpTicketList();
-
-    u32 entries = 0;
-    u32 last_slot = 0;
-    for (u32 i = 0; i < TICKET_LIST_ENTRIES; i++) {
-        const u8* entry = g_list + (size_t)i * TICKET_LIST_ENTRY_BYTES;
-        if (allBytesEqual(entry, TICKET_RIGHTS_ID_BYTES, 0xffu)) {
-            break;
+        if (list_dump &&
+            fwrite(g_list_chunk, 1u, chunk, list_dump) != chunk) {
+            logLine("mounter: ticket list dump short write");
+            fclose(list_dump);
+            list_dump = NULL;
         }
-        if (allBytesEqual(entry, TICKET_RIGHTS_ID_BYTES, 0u)) {
-            continue;
+        for (size_t within = 0;
+             within + TICKET_LIST_ENTRY_BYTES <= chunk;
+             within += TICKET_LIST_ENTRY_BYTES) {
+            const u8* entry = g_list_chunk + within;
+            if (allBytesEqual(entry, TICKET_RIGHTS_ID_BYTES, 0xffu)) {
+                terminated = true;
+                break;
+            }
+            if (allBytesEqual(entry, TICKET_RIGHTS_ID_BYTES, 0u)) {
+                continue;
+            }
+            g_ticket_slots[slots++] =
+                (u16)((off + within) / TICKET_LIST_ENTRY_BYTES);
         }
-        entries++;
-        last_slot = i + 1u;
     }
-    logLine("mounter: ticket list: %u entries", (unsigned)entries);
-    if (entries == 0u) {
+    if (list_dump) {
+        const bool ok = fclose(list_dump) == 0;
+        if (!ok) {
+            logLine("mounter: ticket list dump close failed");
+        }
+    }
+    logLine("mounter: ticket list: %u entries", (unsigned)slots);
+    if (slots == 0u) {
+        fsFileClose(&list_file);
         return true;
+    }
+
+    g_cache = malloc(sizeof(CachedTicket) * slots);
+    if (!g_cache) {
+        logLine("mounter: ticket cache allocation failed");
+        fsFileClose(&list_file);
+        return false;
     }
 
     FsFile data_file;
     rc = fsFsOpenFile(fsys, TICKET_DATA_FILE, FsOpenMode_Read, &data_file);
     if (R_FAILED(rc)) {
         logLine("mounter: ticket.bin open failed 0x%x", (unsigned)rc);
+        fsFileClose(&list_file);
         return false;
     }
     s64 data_size = 0;
@@ -228,63 +248,59 @@ static bool loadTicketStore(FsFileSystem* fsys) {
         logLine("mounter: ticket.bin size %lld (expected %lld)",
                 (long long)data_size, (long long)expected_size);
         fsFileClose(&data_file);
+        fsFileClose(&list_file);
         return false;
     }
 
     u32 logged_bad = 0;
-    for (u32 base = 0; base < last_slot; base += TICKET_SLOTS_PER_READ) {
-        const u32 slots = last_slot - base < TICKET_SLOTS_PER_READ
-                              ? last_slot - base
-                              : TICKET_SLOTS_PER_READ;
-        if (!readFileAt(&data_file, (s64)base * TICKET_SLOT_BYTES, g_slots,
-                        (size_t)slots * TICKET_SLOT_BYTES)) {
+    for (u32 n = 0; n < slots; n++) {
+        const u32 index = g_ticket_slots[n];
+        if (!readFileAt(&data_file, (s64)index * TICKET_SLOT_BYTES,
+                        g_slots, TICKET_SLOT_BYTES)) {
             fsFileClose(&data_file);
+            fsFileClose(&list_file);
             return false;
         }
-        for (u32 j = 0; j < slots; j++) {
-            const u32 index = base + j;
-            const u8* list_entry =
-                g_list + (size_t)index * TICKET_LIST_ENTRY_BYTES;
-            if (allBytesEqual(list_entry, TICKET_RIGHTS_ID_BYTES, 0xffu) ||
-                allBytesEqual(list_entry, TICKET_RIGHTS_ID_BYTES, 0u)) {
-                continue;
-            }
-            TicketInfo info;
-            if (!ticketParse(g_slots + (size_t)j * TICKET_SLOT_BYTES,
-                             TICKET_SLOT_BYTES, &info) ||
-                memcmp(info.rights_id, list_entry,
-                       TICKET_RIGHTS_ID_BYTES) != 0) {
-                if (logged_bad < TICKET_LIST_LOG_LIMIT) {
-                    logged_bad++;
-                    logLine("mounter: ticket slot %u does not parse",
-                            (unsigned)index);
-                }
-                continue;
-            }
-            if (g_cache_count < TICKET_LIST_ENTRIES) {
-                CachedTicket* ticket = &g_cache[g_cache_count];
-                memcpy(ticket->rights_id, info.rights_id,
-                       TICKET_RIGHTS_ID_BYTES);
-                memcpy(ticket->title_key, info.title_key,
-                       TICKET_TITLE_KEY_BYTES);
-                ticket->key_generation = info.key_generation;
-                ticket->common = info.common ? 1u : 0u;
-                ticket->slot = index;
-                char dump_path[128];
-                snprintf(dump_path, sizeof(dump_path),
-                         TICKET_DUMP_DIR "/00e1-slot-%u.bin",
-                         (unsigned)index);
-                FILE* slot_file = fopen(dump_path, "wb");
-                if (slot_file) {
-                    fwrite(g_slots + (size_t)j * TICKET_SLOT_BYTES, 1u,
-                           TICKET_SLOT_BYTES, slot_file);
-                    fclose(slot_file);
-                }
-                g_cache_count++;
-            }
+        u8 list_entry[TICKET_LIST_ENTRY_BYTES];
+        if (!readFileAt(&list_file,
+                        (s64)index * TICKET_LIST_ENTRY_BYTES,
+                        list_entry, sizeof(list_entry))) {
+            fsFileClose(&data_file);
+            fsFileClose(&list_file);
+            return false;
         }
+        TicketInfo info;
+        if (!ticketParse(g_slots, TICKET_SLOT_BYTES, &info) ||
+            memcmp(info.rights_id, list_entry,
+                   TICKET_RIGHTS_ID_BYTES) != 0) {
+            if (logged_bad < TICKET_LIST_LOG_LIMIT) {
+                logged_bad++;
+                logLine("mounter: ticket slot %u does not parse",
+                        (unsigned)index);
+            }
+            continue;
+        }
+        CachedTicket* ticket = &g_cache[g_cache_count];
+        memcpy(ticket->rights_id, info.rights_id,
+               TICKET_RIGHTS_ID_BYTES);
+        memcpy(ticket->title_key, info.title_key,
+               TICKET_TITLE_KEY_BYTES);
+        ticket->key_generation = info.key_generation;
+        ticket->common = info.common ? 1u : 0u;
+        ticket->slot = index;
+        char dump_path[128];
+        snprintf(dump_path, sizeof(dump_path),
+                 TICKET_DUMP_DIR "/00e1-slot-%u.bin",
+                 (unsigned)index);
+        FILE* slot_file = fopen(dump_path, "wb");
+        if (slot_file) {
+            fwrite(g_slots, 1u, TICKET_SLOT_BYTES, slot_file);
+            fclose(slot_file);
+        }
+        g_cache_count++;
     }
     fsFileClose(&data_file);
+    fsFileClose(&list_file);
     return true;
 }
 
@@ -1224,15 +1240,10 @@ static void ensureStoreLoaded(void) {
         return;
     }
     g_store_failed = true;
+    g_cache = NULL;
+    g_cache_count = 0;
     FsFileSystem fsys;
     if (!mountStore(&fsys)) {
-        return;
-    }
-    g_list = malloc(TICKET_LIST_BYTES);
-    g_cache = malloc(sizeof(CachedTicket) * TICKET_LIST_ENTRIES);
-    if (!g_list || !g_cache) {
-        logLine("mounter: ticket store allocation failed");
-        fsFsClose(&fsys);
         return;
     }
     if (loadTicketStore(&fsys)) {
@@ -1240,9 +1251,23 @@ static void ensureStoreLoaded(void) {
         g_store_failed = false;
         logLine("mounter: ticket store loaded: %u tickets",
                 (unsigned)g_cache_count);
+    } else {
+        free(g_cache);
+        g_cache = NULL;
+        g_cache_count = 0;
     }
     fsFsClose(&fsys);
     probeInternalStores();
+}
+
+void ticketStoreRelease(void) {
+    free(g_cache);
+    g_cache = NULL;
+    g_cache_count = 0;
+    g_store_loaded = false;
+    /* The ticket save must not be mounted a second time in this FS lifetime
+     * once the registry entry is dropped; do not let a later caller retry. */
+    g_store_failed = true;
 }
 
 bool ticketRegisterForProgram(u64 program_id) {

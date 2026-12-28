@@ -35,6 +35,7 @@ static Service g_app_manager;
 static bool g_ncm_ready;
 static bool g_ns_ready;
 static bool g_app_manager_ready;
+static bool g_storage_open_failed[8];
 
 /* Static buffers keep the child stack free; the mounter is single-threaded. */
 static NcmContentMetaKey g_list_keys[REGISTRY_LIST_PAGE_KEYS];
@@ -92,6 +93,7 @@ bool registryInitialize(void) {
         return false;
     }
     g_app_manager_ready = true;
+
     return true;
 }
 
@@ -131,6 +133,43 @@ static Result pushApplicationRecord(uint64_t title_id,
         .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
         .buffers = { { &record, sizeof(record) } },
     );
+}
+
+bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]) {
+    if (!g_ns_ready) {
+        return false;
+    }
+    memset(visible, 0, MOUNTER_TITLE_ID_COUNT * sizeof(*visible));
+    static NsApplicationRecord records[64];
+    const s32 capacity = (s32)(sizeof(records) / sizeof(records[0]));
+    for (s32 offset = 0; offset < 65536;) {
+        s32 count = 0;
+        const Result rc = nsListApplicationRecord(records, capacity, offset, &count);
+        if (R_FAILED(rc) || count < 0 || count > capacity) {
+            return false;
+        }
+        if (!count) {
+            return true;
+        }
+        for (s32 i = 0; i < count; ++i) {
+            const int index = titleIdIndexFor(base, records[i].application_id);
+            if (index >= 0) {
+                visible[index] = true;
+            }
+        }
+        offset += count;
+    }
+    return false;
+}
+
+bool registryPublishExisting(const MounterTitleRecord* record) {
+    if (!record || registryCheckTitle(record->title_id, &record->info) !=
+                   REGISTRY_TITLE_INSTALLED) {
+        return false;
+    }
+    const NcmContentMetaKey key = applicationMetaKey(record->title_id);
+    return R_SUCCEEDED(pushApplicationRecord(record->title_id, &key,
+                       (NcmStorageId)record->info.storage_id));
 }
 
 static Result deleteApplicationRecord(uint64_t title_id) {
@@ -519,6 +558,12 @@ static void recordMounterCandidate(NcmContentMetaDatabase* db,
     if (key->id < id_min || key->id >= id_max) {
         return;
     }
+    if (report) {
+        const int index = titleIdIndexFor(id_min, key->id);
+        if (index >= 0) {
+            report->occupied[index] = true;
+        }
+    }
     if (key->type != NcmContentMetaType_Application ||
         key->install_type != NcmContentInstallType_Full ||
         key->version != 0u) {
@@ -656,10 +701,18 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
         NcmContentMetaDatabase db;
         const Result rc = ncmOpenContentMetaDatabase(&db, storage_id);
         if (R_FAILED(rc)) {
-            logLine("registry: list: storage %u open failed: 0x%x; titles "
-                    "left untouched",
-                    (unsigned)storage_id, (unsigned)rc);
+            /* An unavailable storage (0x21005 on a non-Express SD card) is
+             * skipped; log it once instead of every poll. */
+            if (!g_storage_open_failed[storage_id]) {
+                g_storage_open_failed[storage_id] = true;
+                logLine("registry: list: storage %u unavailable: 0x%x",
+                        (unsigned)storage_id, (unsigned)rc);
+            }
             continue;
+        }
+        g_storage_open_failed[storage_id] = false;
+        if (report) {
+            report->opened_mask |= (uint8_t)(1u << storage_id);
         }
         listMounterTitlesRange(&db, (uint8_t)storage_id, id_min, id_max, out,
                                max, &count, report);

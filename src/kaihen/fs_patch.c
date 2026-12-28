@@ -1,0 +1,952 @@
+#include "fs_patch.h"
+
+#include "mounter/fs_patch_code.h"
+#include "sw2log.h"
+
+#include <kaihen.h>
+#include <kaihen/patch.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <switch/kernel/virtmem.h>
+
+#define FS_PATCH_HDR1_OFFSET 0x2edd8u
+#define FS_PATCH_HDR2_OFFSET 0x2f2e0u
+#define FS_PATCH_HDRCRYPTO_OFFSET 0x35aa4u
+#define FS_PATCH_HDRCRYPTO_RETURN_OFFSET 0x35aa8u
+#define FS_PATCH_VERIFYHDR_OFFSET 0x200e48u
+#define FS_PATCH_READER_OFFSET 0x2de60u
+#define FS_PATCH_CODEINFO_OFFSET 0x1e8b34u
+/* FUN_00101eb0 is the real OpenSdCardFileSystem handler. Its gate 0x11 at
+ * 0x101f04 returns 3 because the migration NPDM mask lacks bits 63/62/21;
+ * the b.ne at 0x101f0c rejects the request. Force the success path. */
+#define FS_PATCH_GATE_OFFSET 0x101f0cu
+/* RegisterExternalKey (fsp-srv cmd 607, FUN_0011bf90) tests the caller's
+ * FS policy for permission 0x24. The migration NPDM lacks that bit, so
+ * drop the `tbz` at 0x11bfe4 and let donor acquisition register external
+ * keys through its own FS session. */
+#define FS_PATCH_EXTERNALKEY_OFFSET 0x11bfe4u
+/* The ticket save 0x80000000000000e1 is also mounted by ES. The mount
+ * registry rejects a second mount with 0xe02 at the existing-entry mode
+ * check (0x1632d8), and releasing a mount removes the shared entry at
+ * 0x1623ac so it cannot be opened again until FS restarts. NOP the check
+ * and force the release branch to return so the ticket store stays
+ * readable across attempts. */
+#define FS_PATCH_BYPASS_OFFSET 0x1632d8u
+#define FS_PATCH_KEEP_OFFSET 0x1623acu
+
+#define FS_PATCH_HDR1_STOCK 0x360002a0u
+#define FS_PATCH_HDR2_STOCK 0x360034fau
+#define FS_PATCH_HDRCRYPTO_STOCK 0xd10283ffu
+#define FS_PATCH_HDRCRYPTO_RETURN_STOCK 0xa9067bfdu
+#define FS_PATCH_HDRCRYPTO_BYPASS 0x2a1f03e0u
+#define FS_PATCH_HDRCRYPTO_RET 0xd65f0fffu
+#define FS_PATCH_VERIFYHDR_STOCK 0x2a1403e0u
+#define FS_PATCH_VERIFYHDR_BYPASS 0x52800020u
+#define FS_PATCH_READER_STOCK 0xd503237fu
+#define FS_PATCH_CODEINFO_STOCK 0xf80fce9fu
+#define FS_PATCH_GATE_STOCK 0x54000181u
+#define FS_PATCH_EXTERNALKEY_STOCK 0x36000120u
+#define FS_PATCH_BYPASS_STOCK 0x37001668u
+#define FS_PATCH_KEEP_STOCK 0x370004c8u
+#define FS_PATCH_KEEP_PATCHED 0x14000026u
+
+#define ARM_NOP 0xd503201fu
+#define ARM_B 0x14000000u
+#define ARM_BL 0x94000000u
+
+#define FS_PATCH_PAGE_BYTES 0x1000u
+#define FS_PATCH_TEXT_QUERY_LIMIT 4096u
+#define FS_PATCH_CAVE_REACH 0x80000ull
+#define FS_PATCH_CAVE_BEFORE 16u
+#define FS_PATCH_CAVE_CHUNK 0x40000u
+#define FS_PATCH_CAVE_SCAN_BYTES \
+    (FS_PATCH_CAVE_CHUNK + FS_PATCH_CAVE_BEFORE)
+#define FS_PATCH_MAX_APPLIED 64u
+
+typedef struct {
+    Service ro;
+    Service dmnt;
+    bool ro_open;
+    bool dmnt_open;
+    Handle fs_process;
+    bool have_fs;
+    bool started;
+    bool ready;
+    bool applied;
+    bool gave_up;
+    unsigned attempts;
+    uint64_t next_attempt_ms;
+    uint64_t text_base;
+    uint64_t text_size;
+} FsPatchState;
+
+typedef struct {
+    OuncehenCodePatch patch;
+} AppliedPatch;
+
+typedef enum {
+    APPLY_OK = 0,
+    APPLY_RETRY,
+    APPLY_FATAL,
+} ApplyOutcome;
+
+typedef enum {
+    SITE_OK = 0,
+    SITE_MISMATCH,
+    SITE_ERROR,
+} SiteOutcome;
+
+static FsPatchState g_state;
+static _Alignas(16) u8 g_cave_scan[FS_PATCH_CAVE_SCAN_BYTES];
+
+#if defined(__SWITCH__)
+static uint64_t nowMs(void) {
+    return armTicksToNs(armGetSystemTick()) / 1000000ull;
+}
+#else
+static uint64_t nowMs(void) {
+    return 0;
+}
+#endif
+
+static void closeServices(void) {
+    if (g_state.have_fs) {
+        svcCloseHandle(g_state.fs_process);
+        g_state.fs_process = INVALID_HANDLE;
+        g_state.have_fs = false;
+    }
+    if (g_state.dmnt_open) {
+        serviceClose(&g_state.dmnt);
+        g_state.dmnt_open = false;
+    }
+    if (g_state.ro_open) {
+        serviceClose(&g_state.ro);
+        g_state.ro_open = false;
+    }
+}
+
+static void scheduleRetry(const char* message, Result rc) {
+    const uint64_t now = nowMs();
+    g_state.attempts++;
+    if (g_state.attempts <= 5u || (g_state.attempts % 20u) == 0u) {
+        if (rc != 0) {
+            logLine("fs: %s (attempt %u, rc=0x%x)", message,
+                    g_state.attempts, (unsigned)rc);
+        } else {
+            logLine("fs: %s (attempt %u)", message, g_state.attempts);
+        }
+    }
+    const uint64_t delay = g_state.attempts < 10u ? 1000u : 5000u;
+    g_state.next_attempt_ms = now + delay;
+}
+
+static void failPermanent(const char* message) {
+    g_state.gave_up = true;
+    logLine("fs: %s", message);
+}
+
+static bool ensureServices(void) {
+    if (!g_state.ro_open) {
+        Result rc = smGetService(&g_state.ro, "ldr:ro");
+        if (R_FAILED(rc)) {
+            scheduleRetry("ldr:ro unavailable", rc);
+            return false;
+        }
+        g_state.ro_open = true;
+        rc = kaihenAttachProcess(&g_state.ro);
+        if (R_FAILED(rc)) {
+            serviceClose(&g_state.ro);
+            g_state.ro_open = false;
+            scheduleRetry("ldr:ro attach failed", rc);
+            return false;
+        }
+    }
+    if (!g_state.dmnt_open) {
+        Result rc = ouncehenOpenCodePatchService(&g_state.dmnt);
+        if (R_FAILED(rc)) {
+            scheduleRetry("ro:dmnt unavailable", rc);
+            return false;
+        }
+        g_state.dmnt_open = true;
+    }
+    if (!g_state.have_fs) {
+        Service hen;
+        Result rc = kaihenOpenHomebrewSession(&g_state.ro, &hen);
+        if (R_FAILED(rc)) {
+            scheduleRetry("HEN homebrew session unavailable", rc);
+            return false;
+        }
+        Handle fs = INVALID_HANDLE;
+        rc = henGetFilesystemProcess(&hen, &fs);
+        serviceClose(&hen);
+        if (R_FAILED(rc) || fs == INVALID_HANDLE) {
+            scheduleRetry("HEN filesystem handle not ready",
+                          R_FAILED(rc) ? rc : 0);
+            return false;
+        }
+        g_state.fs_process = fs;
+        g_state.have_fs = true;
+    }
+    return true;
+}
+
+static u32 getLe32(const u8* at) {
+    return (u32)at[0] | ((u32)at[1] << 8) | ((u32)at[2] << 16) |
+           ((u32)at[3] << 24);
+}
+
+static Result readCode(u64 address, void* output, size_t size) {
+    return ouncehenReadFsCode(&g_state.dmnt, g_state.fs_process, address,
+                              output, size);
+}
+
+static Result readWord(u64 address, u32* out) {
+    u8 bytes[4];
+    const Result rc = readCode(address, bytes, sizeof(bytes));
+    if (R_SUCCEEDED(rc)) {
+        *out = getLe32(bytes);
+    }
+    return rc;
+}
+
+static Result findFsText(u64* base, u64* size) {
+    u64 address = 0;
+    for (u32 i = 0; i < FS_PATCH_TEXT_QUERY_LIMIT; i++) {
+        MemoryInfo info;
+        memset(&info, 0, sizeof(info));
+        Result rc = ouncehenQueryFsMemory(&g_state.dmnt, g_state.fs_process,
+                                          address, &info);
+        if (R_FAILED(rc)) {
+            return rc;
+        }
+        if (info.size == 0u || info.addr > UINT64_MAX - info.size) {
+            break;
+        }
+        if (info.type == MemType_CodeStatic && (info.perm & Perm_X) != 0u) {
+            u64 text_size = info.size;
+            MemoryInfo tail;
+            memset(&tail, 0, sizeof(tail));
+            if (info.perm == Perm_X && info.addr <= UINT64_MAX - info.size &&
+                R_SUCCEEDED(ouncehenQueryFsMemory(
+                    &g_state.dmnt, g_state.fs_process,
+                    info.addr + info.size, &tail)) &&
+                tail.type == MemType_CodeStatic &&
+                tail.perm == Perm_Rx &&
+                tail.size == FS_PATCH_PAGE_BYTES) {
+                text_size += FS_PATCH_PAGE_BYTES;
+            }
+            *base = info.addr;
+            *size = text_size;
+            return 0;
+        }
+        const u64 next = info.addr + info.size;
+        if (next <= address) {
+            break;
+        }
+        address = next;
+    }
+    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+static bool isBranchInText(u32 word, u64 site, u64 base, u64 size) {
+    if ((word & 0xFC000000u) != ARM_BL &&
+        (word & 0xFC000000u) != ARM_B) {
+        return false;
+    }
+    u32 raw = word & 0x03FFFFFFu;
+    if ((raw & 0x02000000u) != 0u) {
+        raw |= 0xFC000000u;
+    }
+    const s64 delta = (s64)(s32)raw * 4;
+    const u64 target = site + (u64)delta;
+    return target >= base && target < base + size;
+}
+
+static bool isCaveTerminator(u32 word) {
+    return word == 0xd65f03c0u || word == 0xd65f0fffu ||
+           word == 0xd65f0bffu || (word & 0xfc000000u) == ARM_B ||
+           (word & 0xfffffc1fu) == 0xd61f0000u;
+}
+
+static u64 distanceTo(u64 a, u64 b) {
+    return a > b ? a - b : b - a;
+}
+
+/* Finds zero 16-byte blocks preceded by a function/branch terminator. The
+ * last page of FS text is reserved by LayeredFS and is never a cave. Reads
+ * stay inside the main executable region so ro:dmnt accepts each range. */
+static Result findCaves(u64 base, u64 size, u64 site_addr, u64* caves,
+                        size_t count, const u64* avoid, size_t avoid_count) {
+    if (!caves || count == 0u || count > 16u ||
+        site_addr < base || size < 2u * FS_PATCH_PAGE_BYTES ||
+        site_addr - base >= size) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    const u64 site = site_addr - base;
+    const u64 main_end = size - FS_PATCH_PAGE_BYTES;
+    const u64 lo = site > FS_PATCH_CAVE_REACH + 0x10000ull
+                       ? (site - FS_PATCH_CAVE_REACH) & ~(u64)15u
+                       : 0x10000ull;
+    const u64 hi = site + FS_PATCH_CAVE_REACH < main_end
+                       ? (site + FS_PATCH_CAVE_REACH) & ~(u64)15u
+                       : main_end;
+    if (hi <= lo) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+
+    u64 best[16];
+    size_t got = 0;
+    for (u64 off = lo; off < hi; off += FS_PATCH_CAVE_CHUNK) {
+        const u64 end = off + FS_PATCH_CAVE_CHUNK < hi
+                            ? off + FS_PATCH_CAVE_CHUNK
+                            : hi;
+        const u64 read_start = off - FS_PATCH_CAVE_BEFORE;
+        const u64 read_end = end;
+        if (read_end <= read_start ||
+            read_end - read_start > sizeof(g_cave_scan)) {
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+        const Result rc = readCode(base + read_start, g_cave_scan,
+                                   (size_t)(read_end - read_start));
+        if (R_FAILED(rc)) {
+            return rc;
+        }
+        for (u64 o = off; o + 16u <= end; o += 16u) {
+            const u8* at = g_cave_scan + FS_PATCH_CAVE_BEFORE + (o - off);
+            if (!isCaveTerminator(getLe32(at - 4u))) {
+                continue;
+            }
+            bool all_zero = true;
+            for (u32 i = 0; i < 16u; i++) {
+                if (at[i] != 0u) {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if (!all_zero) {
+                continue;
+            }
+            bool excluded = false;
+            for (size_t i = 0; i < avoid_count; i++) {
+                if (avoid[i] == base + o) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (excluded) {
+                continue;
+            }
+            const u64 dist = distanceTo(o, site);
+            if (dist >= FS_PATCH_CAVE_REACH) {
+                continue;
+            }
+            if (got < count) {
+                best[got++] = o;
+            } else {
+                size_t far = 0;
+                for (size_t i = 1; i < got; i++) {
+                    if (distanceTo(best[i], site) >
+                        distanceTo(best[far], site)) {
+                        far = i;
+                    }
+                }
+                if (dist < distanceTo(best[far], site)) {
+                    best[far] = o;
+                }
+            }
+        }
+    }
+    if (got != count) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    for (size_t i = 1; i < got; i++) {
+        const u64 value = best[i];
+        size_t j = i;
+        while (j > 0u && best[j - 1u] > value) {
+            best[j] = best[j - 1u];
+            j--;
+        }
+        best[j] = value;
+    }
+    for (size_t i = 0; i < got; i++) {
+        caves[i] = base + best[i];
+    }
+    return 0;
+}
+
+static SiteOutcome installOne(u64 address, const void* expected,
+                              const void* replacement, size_t size,
+                              AppliedPatch* applied, size_t* applied_count,
+                              Result* out_rc) {
+    *out_rc = 0;
+    u8 current[16];
+    if (size != 4u && size != 16u) {
+        *out_rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        return SITE_ERROR;
+    }
+    Result rc = readCode(address, current, size);
+    if (R_FAILED(rc)) {
+        *out_rc = rc;
+        return SITE_ERROR;
+    }
+    if (memcmp(current, replacement, size) == 0) {
+        /* A previous run or another installer already wrote this span. */
+        return SITE_OK;
+    }
+    if (memcmp(current, expected, size) != 0) {
+        return SITE_MISMATCH;
+    }
+    OuncehenCodePatch record;
+    memset(&record, 0, sizeof(record));
+    rc = ouncehenInstallFsStagingPatch(&g_state.dmnt, g_state.fs_process,
+                                       address, expected, replacement, size,
+                                       &record);
+    if (record.active) {
+        if (*applied_count < FS_PATCH_MAX_APPLIED) {
+            applied[*applied_count].patch = record;
+            (*applied_count)++;
+        } else {
+            /* Unreachable with the current patch set; never leak ownership. */
+            if (!R_FAILED(rc)) {
+                (void)ouncehenRemoveFsCodePatch(&g_state.dmnt, &record);
+            }
+            *out_rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            return SITE_ERROR;
+        }
+    }
+    if (R_FAILED(rc)) {
+        *out_rc = rc;
+        return SITE_ERROR;
+    }
+    if (!record.active) {
+        *out_rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        return SITE_ERROR;
+    }
+    return SITE_OK;
+}
+
+static void rollbackApplied(AppliedPatch* applied, size_t count) {
+    for (size_t i = count; i > 0u; i--) {
+        OuncehenCodePatch* patch = &applied[i - 1u].patch;
+        if (!patch->active) {
+            continue;
+        }
+        const Result rc = ouncehenRemoveFsCodePatch(&g_state.dmnt, patch);
+        if (R_FAILED(rc)) {
+            logLine("fs: rollback at 0x%llx failed: 0x%x",
+                    (unsigned long long)patch->range.address, (unsigned)rc);
+        }
+    }
+}
+
+static ApplyOutcome siteFailure(const char* what, u64 address,
+                                SiteOutcome outcome, Result rc,
+                                AppliedPatch* applied, size_t applied_count) {
+    if (outcome == SITE_MISMATCH) {
+        logLine("fs: %s site at 0x%llx does not match firmware 23.0.1; "
+                "refusing to patch", what, (unsigned long long)address);
+        rollbackApplied(applied, applied_count);
+        failPermanent("FS code does not match firmware 23.0.1");
+        return APPLY_FATAL;
+    }
+    logLine("fs: %s patch at 0x%llx failed: 0x%x",
+            what, (unsigned long long)address, (unsigned)rc);
+    rollbackApplied(applied, applied_count);
+    return APPLY_RETRY;
+}
+
+static ApplyOutcome applyAll(void) {
+    u64 base = 0;
+    u64 size = 0;
+    Result rc = findFsText(&base, &size);
+    if (R_FAILED(rc)) {
+        logLine("fs: text region lookup failed: 0x%x", (unsigned)rc);
+        return APPLY_RETRY;
+    }
+    logLine("fs: text base=0x%llx size=0x%llx",
+            (unsigned long long)base, (unsigned long long)size);
+
+    const u64 hdr1 = base + FS_PATCH_HDR1_OFFSET;
+    const u64 hdr2 = base + FS_PATCH_HDR2_OFFSET;
+    const u64 hdrcrypto = base + FS_PATCH_HDRCRYPTO_OFFSET;
+    const u64 hdrcrypto_ret = base + FS_PATCH_HDRCRYPTO_RETURN_OFFSET;
+    const u64 verifyhdr = base + FS_PATCH_VERIFYHDR_OFFSET;
+    const u64 reader = base + FS_PATCH_READER_OFFSET;
+    const u64 codeinfo = base + FS_PATCH_CODEINFO_OFFSET;
+    const u64 gate = base + FS_PATCH_GATE_OFFSET;
+    const u64 externalkey = base + FS_PATCH_EXTERNALKEY_OFFSET;
+    const u64 bypass = base + FS_PATCH_BYPASS_OFFSET;
+    const u64 keep = base + FS_PATCH_KEEP_OFFSET;
+    static const u64 site_offsets[] = {
+        FS_PATCH_HDR1_OFFSET,       FS_PATCH_HDR2_OFFSET,
+        FS_PATCH_HDRCRYPTO_OFFSET,  FS_PATCH_HDRCRYPTO_RETURN_OFFSET,
+        FS_PATCH_VERIFYHDR_OFFSET,  FS_PATCH_READER_OFFSET,
+        FS_PATCH_CODEINFO_OFFSET,   FS_PATCH_GATE_OFFSET,
+        FS_PATCH_EXTERNALKEY_OFFSET, FS_PATCH_BYPASS_OFFSET,
+        FS_PATCH_KEEP_OFFSET,
+    };
+    for (size_t i = 0; i < sizeof(site_offsets) / sizeof(site_offsets[0]);
+         i++) {
+        if (site_offsets[i] + 4u > size) {
+            logLine("fs: text size 0x%llx too small for the 23.0.1 sites",
+                    (unsigned long long)size);
+            failPermanent("FS text layout is not supported");
+            return APPLY_FATAL;
+        }
+    }
+
+    u32 hdr1_word = 0, hdr2_word = 0;
+    u32 hc_word = 0, hc_ret_word = 0;
+    u32 verify_word = 0, reader_word = 0, codeinfo_word = 0, gate_word = 0;
+    u32 externalkey_word = 0, bypass_word = 0, keep_word = 0;
+    if (R_FAILED(readWord(hdr1, &hdr1_word)) ||
+        R_FAILED(readWord(hdr2, &hdr2_word)) ||
+        R_FAILED(readWord(hdrcrypto, &hc_word)) ||
+        R_FAILED(readWord(hdrcrypto_ret, &hc_ret_word)) ||
+        R_FAILED(readWord(verifyhdr, &verify_word)) ||
+        R_FAILED(readWord(reader, &reader_word)) ||
+        R_FAILED(readWord(codeinfo, &codeinfo_word)) ||
+        R_FAILED(readWord(gate, &gate_word)) ||
+        R_FAILED(readWord(externalkey, &externalkey_word)) ||
+        R_FAILED(readWord(bypass, &bypass_word)) ||
+        R_FAILED(readWord(keep, &keep_word))) {
+        logLine("fs: patch site read failed");
+        return APPLY_RETRY;
+    }
+    logLine("fs: sites hdr1=%08x hdr2=%08x hc=%08x/%08x verify=%08x "
+            "reader=%08x codeinfo=%08x gate=%08x ext=%08x bypass=%08x "
+            "keep=%08x",
+            (unsigned)hdr1_word, (unsigned)hdr2_word, (unsigned)hc_word,
+            (unsigned)hc_ret_word, (unsigned)verify_word,
+            (unsigned)reader_word, (unsigned)codeinfo_word,
+            (unsigned)gate_word, (unsigned)externalkey_word,
+            (unsigned)bypass_word, (unsigned)keep_word);
+
+    const bool hdr1_stock = hdr1_word == FS_PATCH_HDR1_STOCK;
+    const bool hdr1_patched = hdr1_word == ARM_NOP;
+    const bool hdr2_stock = hdr2_word == FS_PATCH_HDR2_STOCK;
+    const bool hdr2_patched = hdr2_word == ARM_NOP;
+    const bool hc_stock = hc_word == FS_PATCH_HDRCRYPTO_STOCK &&
+                          hc_ret_word == FS_PATCH_HDRCRYPTO_RETURN_STOCK;
+    const bool hc_patched = hc_word == FS_PATCH_HDRCRYPTO_BYPASS &&
+                            hc_ret_word == FS_PATCH_HDRCRYPTO_RET;
+    const bool verify_stock = verify_word == FS_PATCH_VERIFYHDR_STOCK;
+    const bool verify_patched = verify_word == FS_PATCH_VERIFYHDR_BYPASS;
+    const bool reader_stock = reader_word == FS_PATCH_READER_STOCK;
+    const bool reader_patched =
+        isBranchInText(reader_word, reader, base, size);
+    const bool codeinfo_stock = codeinfo_word == FS_PATCH_CODEINFO_STOCK;
+    const bool codeinfo_patched =
+        isBranchInText(codeinfo_word, codeinfo, base, size);
+    const bool gate_stock = gate_word == FS_PATCH_GATE_STOCK;
+    const bool gate_patched = gate_word == ARM_NOP;
+    const bool ext_stock = externalkey_word == FS_PATCH_EXTERNALKEY_STOCK;
+    const bool ext_patched = externalkey_word == ARM_NOP;
+    const bool bypass_stock = bypass_word == FS_PATCH_BYPASS_STOCK;
+    const bool bypass_patched = bypass_word == ARM_NOP;
+    const bool keep_stock = keep_word == FS_PATCH_KEEP_STOCK;
+    const bool keep_patched = keep_word == FS_PATCH_KEEP_PATCHED;
+
+    if ((!hdr1_stock && !hdr1_patched) ||
+        (!hdr2_stock && !hdr2_patched) ||
+        (!hc_stock && !hc_patched) ||
+        (!verify_stock && !verify_patched) ||
+        (!reader_stock && !reader_patched) ||
+        (!codeinfo_stock && !codeinfo_patched) ||
+        (!gate_stock && !gate_patched) ||
+        (!ext_stock && !ext_patched) ||
+        (!bypass_stock && !bypass_patched) ||
+        (!keep_stock && !keep_patched)) {
+        logLine("fs: FS code does not match firmware 23.0.1; refusing to "
+                "patch");
+        failPermanent("FS code does not match firmware 23.0.1");
+        return APPLY_FATAL;
+    }
+
+    if (hdr1_patched && hdr2_patched && hc_patched && verify_patched &&
+        reader_patched && codeinfo_patched && gate_patched && ext_patched &&
+        bypass_patched && keep_patched) {
+        g_state.text_base = base;
+        g_state.text_size = size;
+        logLine("fs: already patched by an earlier run; keeping it");
+        return APPLY_OK;
+    }
+
+    u64 codeinfo_caves[FS_PATCH_CODE_CAVES] = {0};
+    u64 reader_caves[FS_PATCH_READER_CAVES] = {0};
+    u8 codeinfo_code[FS_PATCH_CODE_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    u8 reader_code[FS_PATCH_READER_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    u32 codeinfo_branch = 0;
+    u32 reader_branch = 0;
+    if (codeinfo_stock) {
+        rc = findCaves(base, size, codeinfo, codeinfo_caves,
+                       FS_PATCH_CODE_CAVES, NULL, 0u);
+        if (R_FAILED(rc)) {
+            logLine("fs: not enough code caves near code-info: 0x%x",
+                    (unsigned)rc);
+            failPermanent("not enough zero code caves near code-info");
+            return APPLY_FATAL;
+        }
+        if (!fsPatchBuildCodeInfo(codeinfo_caves, codeinfo, codeinfo_code) ||
+            !fsPatchMakeBranch(ARM_BL, codeinfo, codeinfo_caves[0],
+                               &codeinfo_branch)) {
+            failPermanent("code-info cave program build failed");
+            return APPLY_FATAL;
+        }
+    }
+    if (reader_stock) {
+        rc = findCaves(base, size, reader, reader_caves,
+                       FS_PATCH_READER_CAVES,
+                       codeinfo_stock ? codeinfo_caves : NULL,
+                       codeinfo_stock ? FS_PATCH_CODE_CAVES : 0u);
+        if (R_FAILED(rc)) {
+            logLine("fs: not enough code caves near reader: 0x%x",
+                    (unsigned)rc);
+            failPermanent("not enough zero code caves near reader");
+            return APPLY_FATAL;
+        }
+        if (!fsPatchBuildReader(reader_caves, reader, reader_code) ||
+            !fsPatchMakeBranch(ARM_B, reader, reader_caves[0],
+                               &reader_branch)) {
+            failPermanent("reader cave program build failed");
+            return APPLY_FATAL;
+        }
+    }
+
+    AppliedPatch applied[FS_PATCH_MAX_APPLIED];
+    size_t applied_count = 0;
+    const u8 zero16[16] = {0};
+    const u32 nop = ARM_NOP;
+    const u32 hdr1_orig = FS_PATCH_HDR1_STOCK;
+    const u32 hdr2_orig = FS_PATCH_HDR2_STOCK;
+    const u32 hc_orig = FS_PATCH_HDRCRYPTO_STOCK;
+    const u32 hc_ret_orig = FS_PATCH_HDRCRYPTO_RETURN_STOCK;
+    const u32 verify_orig = FS_PATCH_VERIFYHDR_STOCK;
+    const u32 verify_new = FS_PATCH_VERIFYHDR_BYPASS;
+    const u32 hc_new = FS_PATCH_HDRCRYPTO_BYPASS;
+    const u32 hc_ret_new = FS_PATCH_HDRCRYPTO_RET;
+    const u32 reader_orig = FS_PATCH_READER_STOCK;
+    const u32 codeinfo_orig = FS_PATCH_CODEINFO_STOCK;
+    const u32 gate_orig = FS_PATCH_GATE_STOCK;
+    const u32 ext_orig = FS_PATCH_EXTERNALKEY_STOCK;
+    const u32 bypass_orig = FS_PATCH_BYPASS_STOCK;
+    const u32 keep_orig = FS_PATCH_KEEP_STOCK;
+    const u32 keep_new = FS_PATCH_KEEP_PATCHED;
+
+    if (codeinfo_stock) {
+        for (size_t i = 0; i < FS_PATCH_CODE_CAVES; i++) {
+            Result erc = 0;
+            const SiteOutcome out = installOne(
+                codeinfo_caves[i], zero16, codeinfo_code[i],
+                FS_PATCH_CODE_CAVE_BYTES, applied, &applied_count, &erc);
+            if (out != SITE_OK) {
+                return siteFailure("code-info cave", codeinfo_caves[i], out,
+                                   erc, applied, applied_count);
+            }
+        }
+    }
+    if (reader_stock) {
+        for (size_t i = 0; i < FS_PATCH_READER_CAVES; i++) {
+            Result erc = 0;
+            const SiteOutcome out = installOne(
+                reader_caves[i], zero16, reader_code[i],
+                FS_PATCH_CODE_CAVE_BYTES, applied, &applied_count, &erc);
+            if (out != SITE_OK) {
+                return siteFailure("reader cave", reader_caves[i], out, erc,
+                                   applied, applied_count);
+            }
+        }
+    }
+
+    if (hdr1_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(hdr1, &hdr1_orig, &nop, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("hdr1", hdr1, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (hdr2_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(hdr2, &hdr2_orig, &nop, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("hdr2", hdr2, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (hc_stock) {
+        Result erc = 0;
+        SiteOutcome out = installOne(hdrcrypto, &hc_orig, &hc_new, 4u,
+                                     applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("header-crypto", hdrcrypto, out, erc, applied,
+                               applied_count);
+        }
+        out = installOne(hdrcrypto_ret, &hc_ret_orig, &hc_ret_new, 4u,
+                         applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("header-crypto return", hdrcrypto_ret, out,
+                               erc, applied, applied_count);
+        }
+    }
+    if (verify_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(verifyhdr, &verify_orig,
+                                           &verify_new, 4u, applied,
+                                           &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("header-verify", verifyhdr, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (codeinfo_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(codeinfo, &codeinfo_orig,
+                                           &codeinfo_branch, 4u, applied,
+                                           &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("code-info", codeinfo, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (reader_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(reader, &reader_orig,
+                                           &reader_branch, 4u, applied,
+                                           &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("reader", reader, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (gate_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(gate, &gate_orig, &nop, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("SD gate", gate, out, erc, applied,
+                               applied_count);
+        }
+    }
+    if (ext_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(externalkey, &ext_orig, &nop, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("external-key gate", externalkey, out, erc,
+                               applied, applied_count);
+        }
+    }
+    if (bypass_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(bypass, &bypass_orig, &nop, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("ticket-save mount", bypass, out, erc,
+                               applied, applied_count);
+        }
+    }
+    if (keep_stock) {
+        Result erc = 0;
+        const SiteOutcome out = installOne(keep, &keep_orig, &keep_new, 4u,
+                                           applied, &applied_count, &erc);
+        if (out != SITE_OK) {
+            return siteFailure("ticket-save release", keep, out, erc,
+                               applied, applied_count);
+        }
+    }
+
+    g_state.text_base = base;
+    g_state.text_size = size;
+    logLine("fs: patches applied (codeinfo first=0x%llx, "
+            "reader first=0x%llx, hdrcrypto=0x%llx, gate=0x%llx, "
+            "externalkey=0x%llx, bypass=0x%llx, keep=0x%llx)",
+            (unsigned long long)(codeinfo_stock ? codeinfo_caves[0] : 0u),
+            (unsigned long long)(reader_stock ? reader_caves[0] : 0u),
+            (unsigned long long)hdrcrypto, (unsigned long long)gate,
+            (unsigned long long)externalkey, (unsigned long long)bypass,
+            (unsigned long long)keep);
+    return APPLY_OK;
+}
+
+/* Changes execute permission on one page of our own heap mapped through RO.
+ * kaiHEN's RO service calls svcSetProcessMemoryPermission on our process,
+ * which makes the kernel invalidate every core's instruction cache. This
+ * avoids touching FS's execution permissions, which LayeredFS shares. */
+static bool flushIcacheWithJit(void) {
+    const size_t page = FS_PATCH_PAGE_BYTES;
+    u8* backing = malloc(page * 2u);
+    if (!backing) {
+        return false;
+    }
+    u8* source = (u8*)(((uintptr_t)backing + page - 1u) &
+                       ~(uintptr_t)(page - 1u));
+    if ((uintptr_t)source + page > (uintptr_t)backing + page * 2u) {
+        free(backing);
+        return false;
+    }
+    memset(source, 0, page);
+
+    bool ok = false;
+    bool keep_backing = false;
+    virtmemLock();
+    void* destination = virtmemFindCodeMemory(page, 0);
+    if (destination) {
+        KaihenJitImageRange range = {0, page, Perm_Rx, 0};
+        const struct {
+            u64 pid_placeholder;
+            u64 destination;
+            u64 source;
+            u64 size;
+            u64 count;
+        } in = {0, (u64)destination, (u64)source, page, 1};
+        Result rc = serviceDispatchIn(&g_state.ro,
+                                      KaihenRoCommand_MapJitImage, in,
+            .buffer_attrs = {SfBufferAttr_HipcMapAlias |
+                             SfBufferAttr_In},
+            .buffers = {{&range, sizeof(range)}},
+            .in_send_pid = true);
+        if (R_SUCCEEDED(rc)) {
+            const struct {
+                u64 pid_placeholder;
+                u64 destination;
+                u64 source;
+                u64 size;
+            } out = {0, (u64)destination, (u64)source, page};
+            const Result unmap = serviceDispatchIn(
+                &g_state.ro, KaihenRoCommand_UnmapJitCode, out,
+                .in_send_pid = true);
+            if (R_SUCCEEDED(unmap)) {
+                ok = true;
+            } else {
+                /* The source pages may still be mapped in the plugin. Leak
+                 * the backing rather than let malloc reuse mapped pages. */
+                keep_backing = true;
+                logLine("fs: JIT flush unmap failed: 0x%x",
+                        (unsigned)unmap);
+            }
+        } else {
+            logLine("fs: JIT flush map failed: 0x%x", (unsigned)rc);
+        }
+    } else {
+        logLine("fs: no free code page for JIT flush");
+    }
+    virtmemUnlock();
+    if (!keep_backing) {
+        free(backing);
+    }
+    return ok;
+}
+
+/* Fallback when RO cannot map a JIT page for us: toggling a stock FS text
+ * tail page between Perm_X and Perm_Rx also forces a global I-cache
+ * invalidate. Only used while the whole planned text is still Perm_X; a
+ * LayeredFS tail (Perm_Rx) is left untouched. */
+static bool flushIcacheByTailPermission(void) {
+    if (!g_state.text_base || g_state.text_size < FS_PATCH_PAGE_BYTES) {
+        return false;
+    }
+    const u64 tail =
+        g_state.text_base + g_state.text_size - FS_PATCH_PAGE_BYTES;
+    MemoryInfo info;
+    memset(&info, 0, sizeof(info));
+    Result rc = ouncehenQueryFsMemory(&g_state.dmnt, g_state.fs_process,
+                                      tail, &info);
+    if (R_FAILED(rc) || info.type != MemType_CodeStatic) {
+        return false;
+    }
+    /* Stock/Kernel text is one Perm_X region; RO splits off the tail page
+     * and makes it Perm_Rx on the first call. A Perm_Rx tail belongs to
+     * LayeredFS: toggling it would briefly remove read access while its
+     * resident code and data share that page, so leave it alone. */
+    if (info.perm != Perm_X) {
+        return false;
+    }
+    rc = ouncehenSetFsTextTailPermission(
+        &g_state.dmnt, g_state.fs_process, tail, Perm_Rx);
+    if (R_SUCCEEDED(rc)) {
+        rc = ouncehenSetFsTextTailPermission(
+            &g_state.dmnt, g_state.fs_process, tail, Perm_X);
+    }
+    if (R_FAILED(rc)) {
+        logLine("fs: tail permission flush failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    return true;
+}
+
+static bool flushIcache(void) {
+    if (flushIcacheWithJit()) {
+        logLine("fs: instruction cache flush done (JIT permission)");
+        return true;
+    }
+    if (flushIcacheByTailPermission()) {
+        logLine("fs: instruction cache flush done (FS tail permission)");
+        return true;
+    }
+    return false;
+}
+
+void fsPatchStart(void) {
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.fs_process = INVALID_HANDLE;
+    g_state.started = true;
+}
+
+bool fsPatchReady(void) {
+    return g_state.ready;
+}
+
+bool fsPatchPoll(void) {
+    if (!g_state.started || g_state.ready || g_state.gave_up) {
+        return g_state.ready;
+    }
+    const uint64_t now = nowMs();
+    if (g_state.next_attempt_ms != 0u && now < g_state.next_attempt_ms) {
+        return false;
+    }
+    if (!ensureServices()) {
+        return false;
+    }
+    if (!g_state.applied) {
+        const ApplyOutcome outcome = applyAll();
+        if (outcome == APPLY_FATAL) {
+            closeServices();
+            return false;
+        }
+        if (outcome == APPLY_RETRY) {
+            scheduleRetry("FS patch attempt failed", 0);
+            return false;
+        }
+        g_state.applied = true;
+    }
+    if (!flushIcache()) {
+        scheduleRetry("FS instruction-cache flush failed", 0);
+        return false;
+    }
+    g_state.ready = true;
+    logLine("fs: ready (text=0x%llx size=0x%llx)",
+            (unsigned long long)g_state.text_base,
+            (unsigned long long)g_state.text_size);
+    /* Retained patches live in RO until FS exits; the plugin no longer
+     * needs its RO/HEN sessions or its copy of the FS handle. */
+    closeServices();
+    return true;
+}
+
+void fsPatchStop(void) {
+    if (!g_state.started) {
+        return;
+    }
+    closeServices();
+    g_state.started = false;
+    g_state.ready = false;
+}
+
+bool fsPatchFailed(void) {
+    return g_state.gave_up;
+}

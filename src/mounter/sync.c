@@ -554,7 +554,7 @@ bool syncInitialize(const DonorNpdm* donor) {
     g_shutting_down = false;
     g_settling_polls = 0u;
     g_menu_dirty_count = 0u;
-    if (!titlesInitialize(&g_donor, g_title_base)) {
+    if (!titlesInitialize(g_title_base, titleIdIsMountable, nsoClassifyFile)) {
         return false;
     }
     g_initialized = true;

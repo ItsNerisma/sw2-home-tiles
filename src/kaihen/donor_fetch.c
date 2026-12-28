@@ -1,0 +1,350 @@
+#include "donor_fetch.h"
+
+#include "mounter/donor.h"
+#include "mounter/npdm.h"
+#include "mounter/tickets.h"
+#include "shared/nca_mark.h"
+#include "sw2log.h"
+
+#include <kaihen.h>
+#include <switch.h>
+#include <switch/services/ncm.h>
+
+#include <stdio.h>
+#include <string.h>
+
+#define DONOR_MAX_CANDIDATES 128u
+#define DONOR_LISTING_MAX 128u
+
+typedef struct {
+    u64 program_id;
+    u8 storage_id;
+} DonorCandidate;
+
+/* The output code_info of the latest OpenCodeFileSystem request. One donor
+ * search runs at a time on the plugin main thread. */
+typedef struct {
+    u8 attributes;
+    u8 storage_id;
+    u8 padding[6];
+    u64 program_id;
+} CodeOpenRequest;
+
+_Static_assert(sizeof(CodeOpenRequest) == 16u,
+               "fsp-ldr OpenCodeFileSystem arguments must be 16 bytes");
+
+static NcmApplicationContentMetaKey g_listed[DONOR_LISTING_MAX];
+static DonorCandidate g_candidates[DONOR_MAX_CANDIDATES];
+static u64 g_candidate_ids[DONOR_MAX_CANDIDATES];
+static _Alignas(16) u8 g_code_info[NCA_CODE_INFO_BYTES];
+
+static bool candidateSeen(const DonorCandidate* candidates, size_t count,
+                          u64 program_id, u8 storage_id) {
+    for (size_t i = 0; i < count; i++) {
+        if (candidates[i].program_id == program_id &&
+            candidates[i].storage_id == storage_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Lists Application records on every user-installable storage. Native
+ * Switch 2 titles (04...) are tried before other entries, without assuming
+ * which storage holds them. */
+static size_t collectCandidates(void) {
+    static const NcmStorageId storages[] = {
+        NcmStorageId_BuiltInUser,
+        NcmStorageId_SdCard,
+        NcmStorageId_GameCard,
+    };
+    size_t count = 0;
+    for (size_t s = 0;
+         s < sizeof(storages) / sizeof(storages[0]) &&
+         count < DONOR_MAX_CANDIDATES;
+         s++) {
+        NcmContentMetaDatabase db;
+        Result rc = ncmOpenContentMetaDatabase(&db, storages[s]);
+        if (R_FAILED(rc)) {
+            logLine("donor: storage %u unavailable (0x%x)",
+                    (unsigned)storages[s], (unsigned)rc);
+            continue;
+        }
+        s32 total = 0;
+        s32 written = 0;
+        rc = ncmContentMetaDatabaseListApplication(
+            &db, &total, &written, g_listed, DONOR_LISTING_MAX,
+            NcmContentMetaType_Application);
+        if (R_FAILED(rc)) {
+            logLine("donor: list on storage %u failed (0x%x)",
+                    (unsigned)storages[s], (unsigned)rc);
+            ncmContentMetaDatabaseClose(&db);
+            continue;
+        }
+        if (written < 0) {
+            written = 0;
+        }
+        if (written > (s32)DONOR_LISTING_MAX) {
+            written = (s32)DONOR_LISTING_MAX;
+        }
+        if (written < total && written == (s32)DONOR_LISTING_MAX) {
+            logLine("donor: %d entries on storage %u, only the first %u "
+                    "are considered", (int)total, (unsigned)storages[s],
+                    (unsigned)DONOR_LISTING_MAX);
+        }
+        logLine("donor: scanned %d installed application(s) on storage %u",
+                (int)written, (unsigned)storages[s]);
+        for (s32 i = 0; i < written && count < DONOR_MAX_CANDIDATES; i++) {
+            const u64 program_id = g_listed[i].application_id;
+            const u8 storage_id = (u8)storages[s];
+            if (program_id == 0u ||
+                candidateSeen(g_candidates, count, program_id, storage_id)) {
+                continue;
+            }
+            g_candidates[count].program_id = program_id;
+            g_candidates[count].storage_id = storage_id;
+            count++;
+        }
+        ncmContentMetaDatabaseClose(&db);
+    }
+    return count;
+}
+
+static Result openLoaderRoot(Handle* out) {
+    *out = INVALID_HANDLE;
+    Service ro;
+    Result rc = smGetService(&ro, "ldr:ro");
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    rc = kaihenAttachProcess(&ro);
+    if (R_SUCCEEDED(rc)) {
+        Service hen;
+        rc = kaihenOpenHomebrewSession(&ro, &hen);
+        if (R_SUCCEEDED(rc)) {
+            Handle root = INVALID_HANDLE;
+            rc = henGetLoaderRoot(&hen, &root);
+            if (R_SUCCEEDED(rc)) {
+                if (root == INVALID_HANDLE) {
+                    rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                } else {
+                    *out = root;
+                }
+            }
+            serviceClose(&hen);
+        }
+    }
+    serviceClose(&ro);
+    return rc;
+}
+
+/* Opens a title's CodeFS through the borrowed fsp-ldr root, matching HEN's
+ * readSignedPolicy request: command 0 takes the 16-byte argument block and
+ * returns a 0x1a4-byte FsCodeInfo through a mapped output buffer. */
+static Result openCodeFileSystem(Handle loader_root, u64 program_id,
+                                 u8 storage_id, u8 attributes,
+                                 FsFileSystem* out) {
+    Service loader;
+    serviceCreate(&loader, loader_root);
+    loader.own_handle = false;
+
+    CodeOpenRequest request;
+    memset(&request, 0, sizeof(request));
+    request.attributes = attributes;
+    request.storage_id = storage_id;
+    request.program_id = program_id;
+
+    FsCodeInfo info;
+    memset(&info, 0, sizeof(info));
+    memset(out, 0, sizeof(*out));
+    const Result rc = serviceDispatchIn(&loader, 0u, request,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers = { { &info, sizeof(info) } },
+        .out_num_objects = 1,
+        .out_objects = &out->s);
+    if (R_SUCCEEDED(rc)) {
+        memcpy(g_code_info, &info, sizeof(info));
+    }
+    return rc;
+}
+
+static bool readDonorNpdm(FsFileSystem* code, u64 program_id, u8 storage_id,
+                          DonorNpdm* out) {
+    FsFile file;
+    Result rc = fsFsOpenFile(code, "/main.npdm", FsOpenMode_Read, &file);
+    if (R_FAILED(rc)) {
+        logLine("donor: installed 0x%016llx: /main.npdm open failed 0x%x",
+                (unsigned long long)program_id, (unsigned)rc);
+        return false;
+    }
+    s64 file_size = 0;
+    rc = fsFileGetSize(&file, &file_size);
+    if (R_FAILED(rc) || file_size < 0x80 || file_size > NPDM_MAX_BYTES) {
+        logLine("donor: installed 0x%016llx: /main.npdm size %lld "
+                "unsupported", (unsigned long long)program_id,
+                (long long)file_size);
+        fsFileClose(&file);
+        return false;
+    }
+    u64 read_size = 0;
+    rc = fsFileRead(&file, 0, out->npdm, (u64)file_size, FsReadOption_None,
+                    &read_size);
+    fsFileClose(&file);
+    if (R_FAILED(rc) || read_size != (u64)file_size) {
+        logLine("donor: installed 0x%016llx: /main.npdm read failed 0x%x "
+                "(%llu/%lld)", (unsigned long long)program_id,
+                (unsigned)rc, (unsigned long long)read_size,
+                (long long)file_size);
+        return false;
+    }
+    out->npdm_size = (size_t)file_size;
+
+    NpdmInfo info;
+    if (!npdmInspect(out->npdm, out->npdm_size, &info)) {
+        logLine("donor: installed 0x%016llx: /main.npdm is not a supported "
+                "NPDM", (unsigned long long)program_id);
+        return false;
+    }
+    logLine("donor: installed 0x%016llx: NPDM %s layout, flags 0x%x, "
+            "region %u, range 0x%016llx..0x%016llx, fsp-srv %u",
+            (unsigned long long)program_id,
+            info.is_switch2_layout ? "Switch 2" : "Switch 1",
+            (unsigned)info.acid_flags, (unsigned)info.memory_region,
+            (unsigned long long)info.program_id_min,
+            (unsigned long long)info.program_id_max,
+            info.has_fsp_srv ? 1u : 0u);
+    if (!npdmIsDonorApplication(&info)) {
+        logLine("donor: installed 0x%016llx: not an Application donor "
+                "(region/layout/fsp-srv/range)",
+                (unsigned long long)program_id);
+        return false;
+    }
+    if (g_code_info[NCA_CODE_INFO_SIGNED_OFFSET] != 1u) {
+        logLine("donor: installed 0x%016llx: code_info missing or unsigned",
+                (unsigned long long)program_id);
+        return false;
+    }
+    out->info = info;
+    const int written = snprintf(out->path, sizeof(out->path),
+                                 "installed:0x%016llx (storage %u)",
+                                 (unsigned long long)program_id,
+                                 (unsigned)storage_id);
+    if (written <= 0 || (size_t)written >= sizeof(out->path) ||
+        donorTitleBase(out) == 0u) {
+        logLine("donor: installed 0x%016llx: no usable title id in ACID "
+                "range", (unsigned long long)program_id);
+        return false;
+    }
+    memcpy(out->code_info, g_code_info, sizeof(out->code_info));
+    out->has_code_info = true;
+    logLine("donor: installed 0x%016llx: signed code_info accepted",
+            (unsigned long long)program_id);
+    return true;
+}
+
+static bool tryInstalledTitleWithAttr(Handle loader_root, u64 program_id,
+                                      u8 storage_id, u8 content_attributes,
+                                      DonorNpdm* out) {
+    FsFileSystem code;
+    Result rc = openCodeFileSystem(loader_root, program_id, storage_id,
+                                   content_attributes, &code);
+    if (R_FAILED(rc)) {
+        logLine("donor: installed 0x%016llx (storage %u, attr %u): "
+                "CodeFS open rc=0x%x", (unsigned long long)program_id,
+                (unsigned)storage_id, (unsigned)content_attributes,
+                (unsigned)rc);
+        return false;
+    }
+    const bool accepted = readDonorNpdm(&code, program_id, storage_id, out);
+    fsFsClose(&code);
+    return accepted;
+}
+
+/* SeedSwap tries attribute 1 then 0 for native 04 titles; Switch 1 titles
+ * use attribute 0 only. Some installed titles open under one attribute and
+ * not the other depending on how their content was installed. */
+static bool tryInstalledTitle(Handle loader_root, u64 program_id,
+                              u8 storage_id, DonorNpdm* out) {
+    const int first_attr = (program_id >> 56u) == 0x04u ? 1 : 0;
+    for (int attr = first_attr; attr >= 0; attr--) {
+        if (tryInstalledTitleWithAttr(loader_root, program_id, storage_id,
+                                      (u8)attr, out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool donorFetchInstalled(DonorNpdm* out) {
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    Result rc = ncmInitialize();
+    if (R_FAILED(rc)) {
+        logLine("donor: ncm unavailable: 0x%x", (unsigned)rc);
+        return false;
+    }
+    const size_t count = collectCandidates();
+    if (count == 0u) {
+        logLine("donor: no installed application found");
+        ncmExit();
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        g_candidate_ids[i] = g_candidates[i].program_id;
+    }
+
+    Handle loader_root = INVALID_HANDLE;
+    rc = openLoaderRoot(&loader_root);
+    if (R_FAILED(rc) || loader_root == INVALID_HANDLE) {
+        logLine("donor: Loader root unavailable: 0x%x", (unsigned)rc);
+        if (loader_root != INVALID_HANDLE) {
+            svcCloseHandle(loader_root);
+        }
+        ncmExit();
+        return false;
+    }
+
+    /* ES registers license records (type 0x11) that OpenCodeFileSystem
+     * accepts; the ticket fallback registers title-key records (0x10).
+     * Keep ES's store open until all CodeFS opens finish. On firmware 23.0.1
+     * the fsp-srv and fsp-ldr objects resolve to the same FS core context B
+     * (verified across boots by the legacy mounter), so cmd 607 records
+     * inserted here are visible to the loader root without a list splice. */
+    ticketProbeEsLicenses(g_candidate_ids, (u32)count);
+    for (size_t i = 0; i < count; i++) {
+        (void)ticketRegisterForProgram(g_candidates[i].program_id);
+    }
+
+    bool found = false;
+    for (unsigned pass = 0; pass < 2u && !found; pass++) {
+        for (size_t i = 0; i < count && !found; i++) {
+            const bool native_switch2 =
+                (g_candidates[i].program_id >> 56u) == 0x04u;
+            if ((pass == 0u) != native_switch2) {
+                continue;
+            }
+            if (tryInstalledTitle(loader_root, g_candidates[i].program_id,
+                                  g_candidates[i].storage_id, out)) {
+                found = true;
+            }
+        }
+    }
+
+    /* Closing the ES store makes ES unregister its external keys (cmd
+     * 0x269), so no later system-triggered ES refresh can re-register a
+     * divergent record and abort ES with FS 0x326802. */
+    ticketReleaseEs();
+    ticketStoreRelease();
+    svcCloseHandle(loader_root);
+    ncmExit();
+
+    if (!found) {
+        memset(out, 0, sizeof(*out));
+        logLine("donor: no usable donor among %zu installed application(s)",
+                count);
+    }
+    return found;
+}

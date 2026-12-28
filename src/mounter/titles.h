@@ -4,7 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "donor.h"
 #include "nso.h"
 #include "../shared/title_files.h"
 #include "../shared/title_id.h"
@@ -31,9 +30,15 @@ typedef struct {
     bool title_id_persisted;
 } TitleEntry;
 
-/* Loads ids.txt for the selected donor and resets the titles list. Call once
- * during sync initialization. */
-bool titlesInitialize(const DonorNpdm* donor, uint64_t title_base);
+/* The catalog owns no installation policy. The legacy mounter restricts IDs
+ * to its donor. Pass NULL for classify_nso to scan only NROs. */
+bool titlesInitialize(uint64_t title_base, bool (*allows_id)(uint64_t),
+                      NsoKind (*classify_nso)(const char*));
+
+/* False after an incomplete scan or an untrusted association file. */
+bool titlesCanReconcile(void);
+bool titlesHasNroBinding(uint64_t title_id);
+bool titlesHasNsoBinding(uint64_t title_id);
 
 /* Reloads ids.txt if it changed outside the mounter, scans /switch and its
  * direct subfolders for .nro and .nso files, assigns title ids and reads the

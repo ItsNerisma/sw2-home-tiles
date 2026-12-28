@@ -18,6 +18,7 @@ LIBS := -L$(SDK)/lib -lounce_core
 
 BUILD := build
 APP_NAME := sw2-home-tiles
+include kaihen.mk
 MONTER_C_SOURCES := \
     src/mounter/main.c \
     src/mounter/boot.c \
@@ -160,6 +161,19 @@ SYNC_TEST_SOURCES := \
 TITLES_TEST_SOURCES := \
     tests/test_titles.c \
     src/shared/title_files.c
+INSTALL_TEST_SOURCES := \
+    tests/test_install.c \
+    tests/nro_host_blob.c \
+    src/kaihen/install.c \
+    src/mounter/titles.c \
+    src/mounter/nro.c \
+    src/mounter/nso.c \
+    src/mounter/npdm.c \
+    src/mounter/nca.c \
+    src/mounter/donor.c \
+    src/mounter/default_icon.c \
+    src/shared/sha256.c \
+    src/shared/title_files.c
 
 $(BUILD)/test_formats: $(TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -169,13 +183,26 @@ $(BUILD)/test_titles: $(TITLES_TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(TITLES_TEST_SOURCES) -o $@
 
+$(BUILD)/test_install: $(INSTALL_TEST_SOURCES) $(SW2LOG_HOST_LIB) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -DMOUNTER_SD_PREFIX='"."' $(INSTALL_TEST_SOURCES) $(SW2LOG_HOST_LIB) -o $@
+
 $(BUILD)/test_sync: $(SYNC_TEST_SOURCES) $(SW2LOG_HOST_LIB) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -DMOUNTER_SD_PREFIX='"/tmp/home-tiles-sync"' $(SYNC_TEST_SOURCES) $(SW2LOG_HOST_LIB) -o $@
 
-test: $(BUILD)/test_formats $(BUILD)/test_sync $(BUILD)/test_titles
+# tests/power_stub comes first so that its headers replace the SDK's.
+$(BUILD)/test_power: tests/test_power.c src/mounter/power.c src/mounter/power.h \
+    $(wildcard tests/power_stub/*.h tests/power_stub/switch/services/*.h) | $(BUILD)
+	$(HOST_CC) -Itests/power_stub $(HOST_CFLAGS) tests/test_power.c \
+	    src/mounter/power.c -o $@
+
+test: $(BUILD)/test_formats $(BUILD)/test_sync $(BUILD)/test_titles \
+      $(BUILD)/test_install $(BUILD)/test_power test-kaihen
 	./$(BUILD)/test_formats
 	./$(BUILD)/test_titles
+	./$(BUILD)/test_install
+	./$(BUILD)/test_power
 	./$(BUILD)/test_sync
 
 clean:

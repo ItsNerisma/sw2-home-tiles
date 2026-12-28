@@ -39,7 +39,9 @@ typedef struct {
     uint64_t mtime_nsec;
 } FileStamp;
 
-static const DonorNpdm* g_donor;
+static bool (*g_allows_id)(uint64_t);
+static NsoKind (*g_classify_nso)(const char*);
+static bool g_scan_complete;
 static uint64_t g_title_base;
 static TitleEntry g_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_entry_count;
@@ -256,9 +258,9 @@ static bool parseIdsStream(FILE* file, char* reason, size_t reason_cap) {
                      (unsigned long long)record.title_id);
             return false;
         }
-        if (!donorAllowsTitleId(g_donor, record.title_id)) {
+        if (!g_allows_id(record.title_id)) {
             snprintf(reason, reason_cap,
-                     "line %u title id 0x%016llx not allowed by donor",
+                     "line %u title id 0x%016llx not allowed",
                      line_number, (unsigned long long)record.title_id);
             return false;
         }
@@ -526,6 +528,7 @@ static const TitleEntry* previousEntry(const char* path) {
 
 static TitleEntry* appendCandidate(const char* path) {
     if (g_candidate_entry_count >= MOUNTER_TITLE_ID_COUNT) {
+        g_scan_complete = false;
         reportProblem("more than %u files in /switch; %s ignored",
                       (unsigned)MOUNTER_TITLE_ID_COUNT, path);
         return NULL;
@@ -582,7 +585,7 @@ static void addFile(const char* path, const struct stat* info) {
     } else {
         char full_path[NRO_TITLE_FS_PATH_MAX];
         entry->nso_kind = titlePathToFs(path, full_path, sizeof(full_path))
-                              ? nsoClassifyFile(full_path)
+                              ? g_classify_nso(full_path)
                               : NSO_KIND_UNREADABLE;
     }
     if (entry->nso_kind == NSO_KIND_UNREADABLE) {
@@ -605,6 +608,7 @@ static bool scanDirectory(const char* folder) {
              MOUNTER_SCAN_DIR, depth ? "/" : "", folder);
     DIR* dir = opendir(dir_paths[depth]);
     if (!dir) {
+        g_scan_complete = false;
         if (errno == ENOENT || errno == ENOTDIR) {
             return true;
         }
@@ -635,7 +639,8 @@ static bool scanDirectory(const char* folder) {
         const int full_length =
             snprintf(full_paths[depth], NRO_TITLE_FS_PATH_MAX, "%s/%s",
                      dir_paths[depth], name);
-        const bool launchable = titlePathIsNro(name) || titlePathIsNso(name);
+        const bool launchable = titlePathIsNro(name) ||
+                                (g_classify_nso && titlePathIsNso(name));
         if (sd_length < 0 || sd_length >= (int)NRO_TITLE_PATH_MAX ||
             full_length < 0 || full_length >= (int)NRO_TITLE_FS_PATH_MAX ||
             strpbrk(name, "\t\r\n")) {
@@ -649,12 +654,14 @@ static bool scanDirectory(const char* folder) {
             if (errno != ENOENT && errno != ENOTDIR) {
                 reportProblem("cannot stat %s (errno %d); keeping previous "
                               "state", sd_paths[depth], errno);
+                g_scan_complete = false;
                 carryPrevious(sd_paths[depth]);
             }
             continue;
         }
         if (S_ISDIR(info.st_mode)) {
             if (depth == 0u && !scanDirectory(name)) {
+                g_scan_complete = false;
                 const size_t length = strlen(sd_paths[0]);
                 sd_paths[0][length] = '/';
                 sd_paths[0][length + 1u] = '\0';
@@ -677,7 +684,9 @@ static int comparePaths(const void* left, const void* right) {
 
 static void scanFiles(void) {
     g_candidate_entry_count = 0u;
+    g_scan_complete = true;
     if (!scanDirectory("")) {
+        g_scan_complete = false;
         return;
     }
     /* Directory order is arbitrary; new ids follow path order. */
@@ -696,6 +705,7 @@ static void loadHidden(void) {
         if (errno == ENOENT) {
             memset(g_hidden, 0, sizeof(g_hidden));
         } else {
+            g_scan_complete = false;
             reportProblem("cannot open hidden/ (errno %d); keeping previous "
                           "state", errno);
         }
@@ -720,6 +730,8 @@ static void loadHidden(void) {
     closedir(dir);
     if (complete) {
         memcpy(g_hidden, found, sizeof(g_hidden));
+    } else {
+        g_scan_complete = false;
     }
 }
 
@@ -871,7 +883,8 @@ static void assignTitleIds(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
         if (name[0] != '\0') {
             for (unsigned index = 0; index < MOUNTER_TITLE_ID_COUNT;
                  index++) {
-                if (!g_id_present[index] || used[index]) {
+                if (!g_id_present[index] || used[index] ||
+                    (!g_classify_nso && !titlePathIsNro(g_ids[index].path))) {
                     continue;
                 }
                 if (strcmp(g_ids[index].name, name) == 0 &&
@@ -909,7 +922,7 @@ static void assignTitleIds(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
              index++) {
             const uint64_t title_id =
                 titleIdForIndex(g_title_base, index);
-            if (!donorAllowsTitleId(g_donor, title_id)) {
+            if (!g_allows_id(title_id)) {
                 continue;
             }
             if (g_id_present[index] || used[index] ||
@@ -945,11 +958,30 @@ static void assignTitleIds(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
     updateNsoIdentities();
 }
 
-bool titlesInitialize(const DonorNpdm* donor, uint64_t title_base) {
-    if (!donor || title_base == 0u) {
+bool titlesCanReconcile(void) {
+    return g_scan_complete && idsChangesAllowed() && !g_ids_dirty;
+}
+
+bool titlesHasNroBinding(uint64_t title_id) {
+    const int index = titleIdIndexFor(g_title_base, title_id);
+    return index >= 0 && g_id_present[index] && g_id_persisted[index] &&
+           titlePathIsNro(g_ids[index].path);
+}
+
+bool titlesHasNsoBinding(uint64_t title_id) {
+    const int index = titleIdIndexFor(g_title_base, title_id);
+    return index >= 0 && g_id_present[index] && g_id_persisted[index] &&
+           titlePathIsNso(g_ids[index].path);
+}
+
+bool titlesInitialize(uint64_t title_base, bool (*allows_id)(uint64_t),
+                      NsoKind (*classify_nso)(const char*)) {
+    if (!allows_id || title_base == 0u) {
         return false;
     }
-    g_donor = donor;
+    g_allows_id = allows_id;
+    g_classify_nso = classify_nso;
+    g_scan_complete = false;
     g_title_base = title_base;
     memset(g_entries, 0, sizeof(g_entries));
     g_entry_count = 0u;
@@ -980,7 +1012,9 @@ void titlesPoll(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
     g_unsettled_files = false;
     reloadIdsIfChanged();
     scanFiles();
-    assignTitleIds(adopted_ids, new_ids_allowed);
+    if (g_scan_complete || g_classify_nso) {
+        assignTitleIds(adopted_ids, new_ids_allowed);
+    }
     loadHidden();
     applyHidden();
     g_titles_startup = false;

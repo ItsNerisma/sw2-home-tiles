@@ -21,6 +21,10 @@ typedef struct {
 bool registryInitialize(void);
 void registryExit(void);
 
+/* NcmStorageId value used in RegistryListReport::opened_mask, spelled out
+ * so host tests can build this header without the Switch SDK. */
+#define REGISTRY_STORAGE_BUILTIN_USER 4u
+
 typedef struct {
     /* True when listing, pagination or reading failed on an opened meta
      * database. A storage whose meta database cannot be opened does not set
@@ -29,6 +33,13 @@ typedef struct {
     /* True for a listed title id in [id_min, id_max) whose meta could not be
      * read; the index is relative to id_min. */
     bool unreadable[MOUNTER_TITLE_ID_COUNT];
+    /* Reserve even unrecognized titles. An empty result with no open
+     * database does not establish that any ID is free. */
+    bool occupied[MOUNTER_TITLE_ID_COUNT];
+    /* Bit n is set when the meta database of NcmStorageId n opened. A Switch 2
+     * reports 0x21005 on SdCard unless the card is microSD Express, so only
+     * BuiltInUser may be required. */
+    uint8_t opened_mask;
 } RegistryListReport;
 
 /* Lists installed Application metas in [id_min, id_max) on SdCard then
@@ -40,6 +51,13 @@ typedef struct {
 size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
                                  MounterTitleRecord* out, size_t max,
                                  RegistryListReport* report);
+
+/* Snapshot the NS records in the catalog range. A partial snapshot must
+ * never be treated as evidence that an application record is missing. */
+bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]);
+
+/* Publish an already installed title without modifying its content or meta. */
+bool registryPublishExisting(const MounterTitleRecord* record);
 
 /* Writes the three NCAs through the NCM placeholder flow, sets and commits
  * the content meta, then pushes the NS application record. Tries SdCard

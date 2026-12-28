@@ -15,6 +15,15 @@ The kaiHEN plugin watches the `switch` folder on your SD card. Each supported ap
 > [!WARNING]
 > This experimental build targets firmware 23.0.1. It changes system behavior in memory and writes to the console's title database. Stopping the plugin does not undo all changes. Keep backups and do not run the legacy mounter alongside it.
 
+## Install
+
+You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) build on the console. This plugin needs cooperative plugin stop (`pluginServiceAcceptExit`) and protocol 14 (`henGetFilesystemProcess`); the `20261201.1` release predates the first.
+
+1. Download `sw2-home-tiles.nso` and `sw2-tile-launcher.nro` from the [latest release](https://github.com/ItsNerisma/sw2-home-tiles/releases/latest).
+2. Put both files in `/kaihen/plugins/sw2-home-tiles/` on the SD card.
+3. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
+4. Restart the console.
+
 ## Everyday use
 
 With the plugin running, put an NRO or application NSO directly in `/switch` or one folder below it. For example:
@@ -47,7 +56,17 @@ Removing an NRO hides its tile but leaves the installed content on the console. 
 
 ## Development
 
-The kaiHEN plugin and the legacy CivSwitchNativeLoader mounter are separate builds. The default Make target is the legacy one. Both rely on the shared `sw2-log-lib` project, which is not included in this repository. The host tests simulate console services and cannot verify HOME behavior on hardware.
+The release ships the kaiHEN plugin and its launcher. The legacy CivSwitchNativeLoader mounter remains the default `make` target. To build either one, install devkitPro with devkitA64 and libounce, and check out [sw2-log-lib](https://github.com/ItsNerisma/sw2-log-lib) next to this repository.
+
+```sh
+make check test
+```
+
+```sh
+make kaihen
+```
+
+`make kaihen` downloads the pinned [okaihen f4997d1](https://github.com/HerXayah/okaihen/tree/f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb) library and writes the plugin to `build/kaihen/plugins/sw2-home-tiles/`. The host tests simulate console services and cannot verify HOME behavior on hardware. Run `make` for the legacy build.
 
 ## Credits
 
