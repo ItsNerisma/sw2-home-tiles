@@ -42,7 +42,7 @@ bool titlesHasNsoBinding(uint64_t title_id);
 
 /* Reloads ids.txt if it changed outside the mounter, scans /switch and its
  * direct subfolders for .nro and .nso files, assigns title ids and reads the
- * hidden markers. A new or changed file is PRESENT once two polls saw the same
+ * hidden markers and hidden.txt. A new or changed file is PRESENT once two polls saw the same
  * size and mtime (the first poll applies immediately). adopted_ids marks ids
  * held by installed titles adopted at startup (or listed but unreadable) so
  * they are never reassigned. new_ids_allowed is false when adoption could not

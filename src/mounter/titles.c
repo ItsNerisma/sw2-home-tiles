@@ -702,19 +702,30 @@ static const char* pathBaseName(const char* path) {
     return slash ? slash + 1 : path;
 }
 
-static void loadHidden(void) {
-    bool found[MOUNTER_TITLE_ID_COUNT];
-    memset(found, 0, sizeof(found));
+static void markNameHidden(bool found[MOUNTER_TITLE_ID_COUNT],
+                           const char* name) {
+    for (size_t i = 0; i < g_entry_count; i++) {
+        const TitleEntry* entry = &g_entries[i];
+        if (!entry->has_title_id ||
+            strcasecmp(name, pathBaseName(entry->path)) != 0) {
+            continue;
+        }
+        const int index = titleIdIndexFor(g_title_base, entry->title_id);
+        if (index >= 0) {
+            found[index] = true;
+        }
+    }
+}
+
+static bool loadHiddenDirectory(bool found[MOUNTER_TITLE_ID_COUNT]) {
     DIR* dir = opendir(MOUNTER_HIDDEN_DIR);
     if (!dir) {
         if (errno == ENOENT) {
-            memset(g_hidden, 0, sizeof(g_hidden));
-        } else {
-            g_scan_complete = false;
-            reportProblem("cannot open hidden/ (errno %d); keeping previous "
-                          "state", errno);
+            return true;
         }
-        return;
+        reportProblem("cannot open hidden/ (errno %d); keeping previous "
+                      "state", errno);
+        return false;
     }
     for (;;) {
         errno = 0;
@@ -733,21 +744,76 @@ static void loadHidden(void) {
             }
             continue;
         }
-        for (size_t i = 0; i < g_entry_count; i++) {
-            const TitleEntry* entry = &g_entries[i];
-            if (!entry->has_title_id ||
-                strcasecmp(item->d_name, pathBaseName(entry->path)) != 0) {
-                continue;
-            }
-            const int index =
-                titleIdIndexFor(g_title_base, entry->title_id);
-            if (index >= 0) {
-                found[index] = true;
-            }
-        }
+        markNameHidden(found, item->d_name);
     }
     const bool complete = errno == 0;
     closedir(dir);
+    return complete;
+}
+
+static bool loadHiddenList(bool found[MOUNTER_TITLE_ID_COUNT]) {
+    FILE* file = fopen(MOUNTER_HIDDEN_LIST_PATH, "rb");
+    if (!file) {
+        if (errno == ENOENT) {
+            return true;
+        }
+        reportProblem("cannot open hidden.txt (errno %d); keeping previous "
+                      "state", errno);
+        return false;
+    }
+    char line[NRO_TITLE_PATH_MAX];
+    size_t length = 0u;
+    unsigned line_number = 0u;
+    bool complete = true;
+    for (;;) {
+        const TitleReadResult read =
+            titleFileReadLine(file, line, sizeof(line), &length);
+        if (read == TITLE_READ_EOF) {
+            break;
+        }
+        line_number++;
+        if (read != TITLE_READ_OK) {
+            reportProblem("hidden.txt line %u unreadable or too long",
+                          line_number);
+            complete = false;
+            break;
+        }
+        char* start = line;
+        if (line_number == 1u && length >= 3u &&
+            (unsigned char)start[0] == 0xef &&
+            (unsigned char)start[1] == 0xbb &&
+            (unsigned char)start[2] == 0xbf) {
+            start += 3;
+        }
+        while (*start == ' ' || *start == '\t') {
+            start++;
+        }
+        if (*start == '\0' || *start == '#') {
+            continue;
+        }
+        char* end = line + length;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+            end--;
+        }
+        *end = '\0';
+        if (end > start) {
+            markNameHidden(found, start);
+        }
+    }
+    if (fclose(file) != 0) {
+        reportProblem("hidden.txt close failed (errno %d)", errno);
+        complete = false;
+    }
+    return complete;
+}
+
+static void loadHidden(void) {
+    bool found[MOUNTER_TITLE_ID_COUNT];
+    memset(found, 0, sizeof(found));
+    bool complete = loadHiddenDirectory(found);
+    if (!loadHiddenList(found)) {
+        complete = false;
+    }
     if (complete) {
         memcpy(g_hidden, found, sizeof(g_hidden));
     } else {

@@ -708,6 +708,16 @@ static void testAttributionRules(void) {
     pollOnce();
     assert(g_register_count == 4u);
     assert(g_registered[3] == TITLE_ID_FROM_INDEX(0u));
+
+    /* hidden.txt hides by file name, with comments and blank lines. */
+    writeText(MOUNTER_HIDDEN_LIST_PATH, "# comment\n\n  ALPHA.NRO  \n");
+    pollOnce();
+    assert(g_remove_count == 4u);
+    assert(syncMountedCount() == 0u);
+    assert(remove(MOUNTER_HIDDEN_LIST_PATH) == 0);
+    pollOnce();
+    assert(g_register_count == 5u);
+    assert(g_registered[4] == TITLE_ID_FROM_INDEX(0u));
     printf("[PASS] hidden or deleted file keeps its id\n");
 }
 
