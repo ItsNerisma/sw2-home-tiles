@@ -20,9 +20,10 @@ The kaiHEN plugin watches the `switch` folder on your SD card. Each supported ap
 You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) build on the console. This plugin needs cooperative plugin stop (`pluginServiceAcceptExit`) and protocol 14 (`henGetFilesystemProcess`); the `20261201.1` release predates the first.
 
 1. Download `sw2-home-tiles.nso` and `sw2-tile-launcher.nro` from the [latest release](https://github.com/ItsNerisma/sw2-home-tiles/releases/latest).
-2. Put both files in `/kaihen/plugins/sw2-home-tiles/` on the SD card.
-3. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
-4. Restart the console.
+2. Put both files in `/kaihen/plugins/sw2-home-tiles/` on the SD card. `sw2-tile-launcher.nro` is a helper for the optional hbmenu proxy, not a homebrew to mount.
+3. Put the homebrew NRO and NSO files you want as tiles in `/switch` or one folder below it. Home Tiles does not scan `/kaihen`.
+4. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
+5. Restart the console.
 
 ## Everyday use
 
