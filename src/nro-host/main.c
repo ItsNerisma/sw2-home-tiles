@@ -13,7 +13,6 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <malloc.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
@@ -21,27 +20,89 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <switch.h>
+#include <switch/nro.h>
 #include <switch/runtime/env.h>
 #include <switch/runtime/hosversion.h>
 #include <switch/services/bsd.h>
-#include <switch2/memory/heap.h>
 #include <unistd.h>
 
 #define PAGE_BYTES 0x1000u
+#define NRO_HOST_INNER_HEAP_BYTES (64u << 20)
 #define NRO_STACK_BYTES 0x100000u
-#define NRO_HEAP_RESERVE_BYTES 0x200000u
-#define NRO_HEAP_STEP_BYTES 0x100000u
-#define NRO_ARGV_BYTES NRO_TITLE_FS_PATH_MAX
+#define NRO_ARGV_BYTES 2048u
+#define NRO_NEXT_PATH_BYTES 512u
+#define NRO_NEXT_ARGV_BYTES 2048u
+#define NRO_SAVED_TLS_OFFSET 0x100u
+#define NRO_SAVED_TLS_BYTES 0x100u
 #define NSO_HEADER_BYTES 0x100u
 #define LOADER_PORT 6767u
 #define LOADER_TIMEOUT_MS 15000
 #define SEND_CHUNK_BYTES 0x10000u
 #define CNL1_FRAME_BYTES 12u
 #define CNL1_MAGIC 0x314C4E43u
-#define NRO_HOST_HOS_VERSION MAKEHOSVERSION(23, 0, 1)
+#define NRO_HOST_HOS_VERSION MAKEHOSVERSION(20, 0, 0)
+#define NRO_HOST_LOADER_MARKER UINT64_C(0x4f554e434548454e) /* OUNCEHEN */
+#define KAIHEN_RO_GET_HOMEBREW_SESSION 65004u
+#define KAIHEN_RO_RELEASE_JIT_CODE 65012u
+#define KAIHEN_RO_RELEASE_NROS 65016u
+#define HEN_GET_FILESYSTEM_ROOT 16u
+#define HEN_GET_SERVICE_MANAGER 19u
+#define HEN_GET_LOADER_ROOT 23u
 
 u32 __nx_applet_type = AppletType_Application;
-size_t __nx_heap_size = 0; /* auto-size to the memory this Application owns */
+size_t __nx_heap_size = 0; /* the heap comes from __libnx_initheap below */
+
+/* The NRO gets the heap from just after the loader's own memory to the top of
+ * the process heap region. OunceTube shrinks its heap to release memory for
+ * svcMapPhysicalMemory and only does so when that end is the region's top, as
+ * hbloader passes it. */
+static u8* g_heap_base;
+static u64 g_heap_size;
+static u8* g_staging;
+static u64 g_staging_size;
+static u64 g_mem_total;
+static u64 g_mem_used;
+static u32 g_mem_total_rc;
+static u32 g_mem_used_rc;
+
+static void resetStaging(void) {
+    g_staging = g_heap_base + NRO_HOST_INNER_HEAP_BYTES;
+    g_staging_size = g_heap_size - NRO_HOST_INNER_HEAP_BYTES;
+}
+
+void __libnx_initheap(void) {
+    extern char* fake_heap_start;
+    extern char* fake_heap_end;
+    u64 total = 0;
+    u64 used = 0;
+    Result total_rc = svcGetInfo(&total, InfoType_TotalMemorySize,
+                                 CUR_PROCESS_HANDLE, 0);
+    Result used_rc = svcGetInfo(&used, InfoType_UsedMemorySize,
+                                CUR_PROCESS_HANDLE, 0);
+    g_mem_total = total;
+    g_mem_used = used;
+    g_mem_total_rc = (u32)total_rc;
+    g_mem_used_rc = (u32)used_rc;
+    if (R_FAILED(total_rc) || R_FAILED(used_rc) ||
+        total <= used + 0x200000u) {
+        return;
+    }
+    /* The mask must be 64-bit: ~0x1FFFFFu is only 32 bits and would cut
+     * the multi-gigabyte heap to its low 32 bits. */
+    const u64 size = (total - used - 0x200000u) & ~0x1FFFFFULL;
+    if (size <= NRO_HOST_INNER_HEAP_BYTES) {
+        return;
+    }
+    void* base = NULL;
+    if (R_FAILED(svcSetHeapSize(&base, size))) {
+        return;
+    }
+    g_heap_base = (u8*)base;
+    g_heap_size = size;
+    resetStaging();
+    fake_heap_start = (char*)g_heap_base;
+    fake_heap_end = (char*)(g_heap_base + NRO_HOST_INNER_HEAP_BYTES);
+}
 
 /* The target NRO may already have sent NotifyRunning, and appletNotifyRunning
  * aborts if AM rejects a second call. Override libounce's weak default (true). */
@@ -78,7 +139,19 @@ extern int nroCallEntry(const ConfigEntry* entries, u64 handle, u64 entry,
                         u64 stack_top);
 
 static char g_argv[NRO_ARGV_BYTES];
+static char g_next_path[NRO_NEXT_PATH_BYTES];
+static char g_next_argv[NRO_NEXT_ARGV_BYTES];
+static u8 g_saved_tls[NRO_SAVED_TLS_BYTES];
 static const char g_loader_info[] = "sw2-home-tiles nro-host";
+
+/* Syscalls that the donor policy allows, as hbloader passes them. Without
+ * these hints, libnx's JIT picks the forbidden CodeMemory syscalls instead of
+ * the kaiHEN code-mapping hooks. */
+static const u64 g_syscall_hints[3] = {
+    UINT64_C(0x007c33fffffffffe),
+    0,
+    UINT64_C(0x1),
+};
 
 static u32 readLe32(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
@@ -160,27 +233,104 @@ static bool readExact(int fd, void* buffer, size_t size) {
     return true;
 }
 
-static u8* allocateAligned(size_t size) {
-    void* pointer = memalign(PAGE_BYTES, size);
-    return pointer ? (u8*)pointer : NULL;
-}
-
-static u8* allocateNroHeap(size_t* out_size) {
-    const size_t free_bytes = (size_t)heapGetFreeSize();
-    if (free_bytes <= NRO_HEAP_RESERVE_BYTES + NRO_HEAP_STEP_BYTES) {
+static u8* takeStaging(u64 size) {
+    const u64 aligned = (size + PAGE_BYTES - 1u) & ~(u64)(PAGE_BYTES - 1u);
+    if (aligned > g_staging_size) {
         return NULL;
     }
-    size_t take =
-        (free_bytes - NRO_HEAP_RESERVE_BYTES) & ~(NRO_HEAP_STEP_BYTES - 1u);
-    while (take >= NRO_HEAP_STEP_BYTES) {
-        void* block = memalign(PAGE_BYTES, take);
-        if (block) {
-            *out_size = take;
-            return (u8*)block;
-        }
-        take -= NRO_HEAP_STEP_BYTES;
+    u8* const out = g_staging;
+    g_staging += aligned;
+    g_staging_size -= aligned;
+    return out;
+}
+
+/* libnx envSetNextLoad receives the same SD paths as under hbloader:
+ * "sdmc:/..." or an absolute "/..." path. */
+static bool nextPathToFs(const char* requested, char* out, size_t cap) {
+    if (!requested || !out || cap == 0u) {
+        return false;
     }
-    return NULL;
+    const size_t prefix_len = strlen(MOUNTER_SD_PREFIX);
+    int written;
+    if (strncmp(requested, MOUNTER_SD_PREFIX, prefix_len) == 0 &&
+        requested[prefix_len] == '/') {
+        written = snprintf(out, cap, "%s", requested);
+    } else if (requested[0] == '/') {
+        written = snprintf(out, cap, "%s%s", MOUNTER_SD_PREFIX, requested);
+    } else {
+        return false;
+    }
+    return written > 0 && (size_t)written < cap;
+}
+
+/* Matches hbloader's unload of a returned NRO before the next one runs: drop
+ * the JIT mappings and every NRO of this ldr:ro session so its heap pages and
+ * staging memory can be reused. */
+static Result releaseNroResources(void) {
+    const u64 pid_placeholder = 0;
+    u64 released = 0;
+    Result rc = serviceDispatchInOut(ldrRoGetServiceSession(),
+                                     KAIHEN_RO_RELEASE_JIT_CODE,
+                                     pid_placeholder, released,
+                                     .in_send_pid = true);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    return serviceDispatchInOut(ldrRoGetServiceSession(),
+                                KAIHEN_RO_RELEASE_NROS, pid_placeholder,
+                                released, .in_send_pid = true);
+}
+
+/* Opens a session of HEN's homebrew interface through the ldr:ro session
+ * bound to this process. The caller owns the returned session. */
+static Result openHenSession(Service* out) {
+    Handle session = INVALID_HANDLE;
+    const u64 pid_placeholder = 0;
+    const Result rc = serviceDispatchIn(
+        ldrRoGetServiceSession(), KAIHEN_RO_GET_HOMEBREW_SESSION,
+        pid_placeholder, .in_send_pid = true,
+        .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+        .out_handles = &session);
+    if (R_SUCCEEDED(rc)) {
+        serviceCreate(out, session);
+    }
+    return rc;
+}
+
+/* Gets a copy of one of HEN's sessions: its FS proxy root, SM proxy, or
+ * fsp-ldr root. The caller owns the returned handle. */
+static Result henCloneHandle(Service* hen, u32 command, Handle* out) {
+    return serviceDispatch(hen, command,
+        .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+        .out_handles = out);
+}
+
+/* A program that shrank the process heap gives the room back before the next
+ * NRO gets a heap override over the same region. */
+static bool restoreNroHeapRegion(void) {
+    u64 current = 0;
+    if (R_SUCCEEDED(svcGetInfo(&current, InfoType_HeapRegionSize,
+                               CUR_PROCESS_HANDLE, 0)) &&
+        current == g_heap_size) {
+        return true;
+    }
+    void* base = NULL;
+    const Result rc = svcSetHeapSize(&base, g_heap_size);
+    if (R_FAILED(rc) || base != (void*)g_heap_base) {
+        logLine("nro-host: cannot restore heap rc=0x%x", (u32)rc);
+        return false;
+    }
+    return true;
+}
+
+static int enterNro(const ConfigEntry* entries, u64 mapped, u64 stack_top) {
+    /* The target's runtime replaces the reent and thread pointers at the end
+     * of this thread's TLS; restore the host's before using libc again. */
+    u8* const tls = (u8*)armGetTls();
+    memcpy(g_saved_tls, tls + NRO_SAVED_TLS_OFFSET, NRO_SAVED_TLS_BYTES);
+    const int result = nroCallEntry(entries, ~0ull, mapped, stack_top);
+    memcpy(tls + NRO_SAVED_TLS_OFFSET, g_saved_tls, NRO_SAVED_TLS_BYTES);
+    return result;
 }
 
 // Forwarding a sys module needs smaller buffers than libounce's defaults.
@@ -333,10 +483,354 @@ static int launchSysModule(const char* path) {
     return result;
 }
 
+/* Runs the NRO path, and follows envSetNextLoad paths in this process like
+ * hbloader does. The returned value is the last NRO's result. */
+static int runNro(const char* initial_path) {
+    char target_path[NRO_TITLE_FS_PATH_MAX];
+    if (snprintf(target_path, sizeof(target_path), "%s", initial_path) >=
+        (int)sizeof(target_path)) {
+        nroHostLog("target NRO path is too long");
+        return 2;
+    }
+    snprintf(g_argv, sizeof(g_argv), "%s", initial_path);
+    snprintf(g_next_argv, sizeof(g_next_argv), "%s", initial_path);
+    g_next_path[0] = '\0';
+    u64 last_result = 0;
+    bool ldr_ready = false;
+    bool hen_checked = false;
+    bool hen_ready = false;
+    Service hen = {0};
+    Handle fs_root = INVALID_HANDLE;
+
+    for (;;) {
+        resetStaging();
+        int fd = open(target_path, O_RDONLY);
+        if (fd < 0) {
+            logLine("nro-host: cannot open target NRO %s", target_path);
+            return 6;
+        }
+        u8 header[0x80];
+        NroLayout layout;
+        if (!readExact(fd, header, sizeof(header)) ||
+            !parseNroHeader(header, &layout)) {
+            close(fd);
+            logLine("nro-host: %s is not a loadable NRO0", target_path);
+            return 7;
+        }
+
+        u8* image = takeStaging(layout.image_size);
+        if (!image) {
+            close(fd);
+            nroHostLog("out of memory for NRO image");
+            return 8;
+        }
+        if (lseek(fd, 0, SEEK_SET) != 0 ||
+            !readExact(fd, image, layout.image_size)) {
+            close(fd);
+            nroHostLog("cannot read NRO image");
+            return 9;
+        }
+        close(fd);
+
+        u8* bss = NULL;
+        if (layout.bss_size > 0u) {
+            bss = takeStaging(layout.bss_size);
+            if (!bss) {
+                nroHostLog("out of memory for NRO bss");
+                return 10;
+            }
+            memset(bss, 0, layout.bss_size);
+        }
+        u8* stack = takeStaging(NRO_STACK_BYTES);
+        if (!stack) {
+            nroHostLog("out of memory for NRO stack");
+            return 11;
+        }
+        u8* const nro_heap = g_staging;
+        const u64 nro_heap_size = g_staging_size;
+        if (nro_heap_size < PAGE_BYTES) {
+            nroHostLog("out of memory for NRO heap");
+            return 12;
+        }
+        logLine("nro-host: heap override 0x%llx size=0x%llx (region 0x%llx size=0x%llx)",
+                (unsigned long long)(uintptr_t)nro_heap,
+                (unsigned long long)nro_heap_size,
+                (unsigned long long)(uintptr_t)g_heap_base,
+                (unsigned long long)g_heap_size);
+
+        // The log stays open through ldr:ro setup so its failures reach the
+        // SD log; it is closed just before the target NRO runs.
+        logLine("nro-host: SD mounted, target %s", target_path);
+
+        Result rc;
+        if (!ldr_ready) {
+            rc = ldrRoInitialize();
+            if (R_FAILED(rc)) {
+                logLine("nro-host: ldr:ro unavailable (donor must declare "
+                        "ldr:ro) rc=0x%x", (u32)rc);
+                return 13;
+            }
+            ldr_ready = true;
+            logLine("nro-host: ldr:ro initialized");
+        }
+        if (!hen_checked) {
+            hen_checked = true;
+            rc = openHenSession(&hen);
+            if (R_SUCCEEDED(rc)) {
+                hen_ready = true;
+                const Result root_rc =
+                    henCloneHandle(&hen, HEN_GET_FILESYSTEM_ROOT, &fs_root);
+                if (R_FAILED(root_rc)) {
+                    fs_root = INVALID_HANDLE;
+                    logLine("nro-host: HEN FS root unavailable rc=0x%x",
+                            (u32)root_rc);
+                }
+            } else {
+                logLine("nro-host: HEN session unavailable rc=0x%x",
+                        (u32)rc);
+            }
+        }
+        u64 mapped = 0;
+        const u64 bss_address =
+            layout.bss_size > 0u ? (u64)(uintptr_t)bss : 0u;
+        rc = ldrRoLoadNro(&mapped, (u64)(uintptr_t)image, layout.image_size,
+                          bss_address, layout.bss_size);
+        if (R_FAILED(rc) || mapped == 0u) {
+            logLine("nro-host: NRO mapping failed rc=0x%x", (u32)rc);
+            return 14;
+        }
+        logLine("nro-host: NRO mapped at 0x%llx size=0x%x bss=0x%x",
+                (unsigned long long)mapped, layout.image_size,
+                layout.bss_size);
+
+        /* ldr:ro moves the source staging pages into the NRO's code mapping,
+         * so the image must be inspected at the mapped address afterwards. */
+        NroOunceInfo ounce = {0};
+        const bool switch2_program =
+            nroGetOunceInfo((const void*)(uintptr_t)mapped,
+                            layout.image_size, &ounce) &&
+            ounce.platform == NroPlatform_Switch2;
+        Handle sm_proxy = INVALID_HANDLE;
+        Handle loader_root = INVALID_HANDLE;
+        if (hen_ready) {
+            const Result sm_rc =
+                henCloneHandle(&hen, HEN_GET_SERVICE_MANAGER, &sm_proxy);
+            if (R_FAILED(sm_rc)) {
+                sm_proxy = INVALID_HANDLE;
+                logLine("nro-host: HEN SM proxy unavailable rc=0x%x",
+                        (u32)sm_rc);
+            }
+            if (switch2_program) {
+                const Result ldr_rc =
+                    henCloneHandle(&hen, HEN_GET_LOADER_ROOT, &loader_root);
+                if (R_FAILED(ldr_rc)) {
+                    loader_root = INVALID_HANDLE;
+                    logLine("nro-host: HEN fsp-ldr root unavailable rc=0x%x",
+                            (u32)ldr_rc);
+                }
+            }
+        }
+        logLine("nro-host: overrides fs-root=0x%x sm=0x%x fsp-ldr=0x%x switch2=%u",
+                (unsigned)fs_root, (unsigned)sm_proxy,
+                (unsigned)loader_root, switch2_program ? 1u : 0u);
+
+        ConfigEntry entries[20];
+        size_t count = 0;
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_MainThreadHandle,
+            .Flags = 0,
+            .Value = {threadGetCurHandle(), 0},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_ProcessHandle,
+            .Flags = 0,
+            .Value = {CUR_PROCESS_HANDLE, 0},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_AppletType,
+            .Flags = 0,
+            .Value = {AppletType_SystemApplication,
+                      EnvAppletFlags_ApplicationOverride},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_OverrideHeap,
+            .Flags = EntryFlag_IsMandatory,
+            .Value = {(u64)(uintptr_t)nro_heap, nro_heap_size},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_Argv,
+            .Flags = 0,
+            .Value = {0, (u64)(uintptr_t)g_argv},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_NextLoadPath,
+            .Flags = 0,
+            .Value = {(u64)(uintptr_t)g_next_path,
+                      (u64)(uintptr_t)g_next_argv},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_LastLoadResult,
+            .Flags = 0,
+            .Value = {last_result, 0},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_SyscallAvailableHint,
+            .Flags = 0,
+            .Value = {g_syscall_hints[0], g_syscall_hints[1]},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_SyscallAvailableHint2,
+            .Flags = 0,
+            .Value = {g_syscall_hints[2], 0},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_RandomSeed,
+            .Flags = 0,
+            .Value = {randomGet64(), randomGet64()},
+        };
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_HosVersion,
+            .Flags = 0,
+            .Value = {NRO_HOST_HOS_VERSION, NRO_HOST_LOADER_MARKER},
+        };
+        /* HEN's FS root is already initialized, and libounce clones an
+         * fsp-srv override without SetCurrentProcess. The override keeps the
+         * FS process identity that can enumerate saves and open ExeFS, which
+         * the donor's plain fsp-srv session cannot. */
+        if (fs_root != INVALID_HANDLE) {
+            entries[count++] = (ConfigEntry){
+                .Key = EntryType_OverrideService,
+                .Flags = 0,
+                .Value = {
+                    smServiceNameToU64(smEncodeName("fsp-srv")),
+                    (u64)fs_root,
+                },
+            };
+        }
+        /* RO allows one initialized session per PID. The NRO runs in the
+         * host's process, so it borrows the host's handle instead of
+         * reopening ldr:ro. */
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_OverrideService,
+            .Flags = 0,
+            .Value = {
+                smServiceNameToU64(smEncodeName("ldr:ro")),
+                (u64)ldrRoGetServiceSession()->session,
+            },
+        };
+        /* Each program gets its own session on HEN's SM proxy. Service
+         * lookups then use HEN's process identity instead of the donor's
+         * narrower service list, and a malformed request closes only this
+         * program's session. Fall back to the host's sm: handle when HEN
+         * is unavailable. */
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_OverrideService,
+            .Flags = 0,
+            .Value = {
+                smServiceNameToU64(smEncodeName("sm:")),
+                sm_proxy != INVALID_HANDLE
+                    ? (u64)sm_proxy
+                    : (u64)smGetServiceSession()->session,
+            },
+        };
+        /* Switch 2 programs also borrow a clone of HEN's fsp-ldr root for
+         * ExeFS access. libounce does not send SetCurrentProcess on this
+         * override because every clone shares Loader's root object. */
+        if (loader_root != INVALID_HANDLE) {
+            entries[count++] = (ConfigEntry){
+                .Key = EntryType_OverrideService,
+                .Flags = 0,
+                .Value = {
+                    smServiceNameToU64(smEncodeName("fsp-ldr")),
+                    (u64)loader_root,
+                },
+            };
+        }
+        entries[count++] = (ConfigEntry){
+            .Key = EntryType_EndOfList,
+            .Flags = 0,
+            .Value = {(u64)(uintptr_t)g_loader_info,
+                      sizeof(g_loader_info)},
+        };
+
+        const u64 stack_top =
+            ((u64)(uintptr_t)(stack + NRO_STACK_BYTES)) & ~0xFull;
+        logLine("nro-host: entering NRO at 0x%llx",
+                (unsigned long long)mapped);
+
+        g_next_path[0] = '\0';
+        fsdevUnmountAll();
+        fsExit();
+        logClose();
+
+        const int result = enterNro(entries, mapped, stack_top);
+        if (sm_proxy != INVALID_HANDLE) {
+            svcCloseHandle(sm_proxy);
+        }
+        if (loader_root != INVALID_HANDLE) {
+            svcCloseHandle(loader_root);
+        }
+        logLine("nro-host: NRO returned %d", result);
+        last_result = (u64)(u32)result;
+        logClose();
+
+        if (g_next_path[0] == '\0') {
+            return result;
+        }
+        const Result release_rc = releaseNroResources();
+        if (R_FAILED(release_rc)) {
+            logLine("nro-host: cannot release NRO rc=0x%x",
+                    (u32)release_rc);
+            return result;
+        }
+        if (!restoreNroHeapRegion()) {
+            return result;
+        }
+        char next_fs_path[NRO_TITLE_FS_PATH_MAX];
+        if (!nextPathToFs(g_next_path, next_fs_path,
+                          sizeof(next_fs_path))) {
+            logLine("nro-host: invalid next NRO path %s", g_next_path);
+            return result;
+        }
+        snprintf(g_argv, sizeof(g_argv), "%s", g_next_argv);
+        snprintf(target_path, sizeof(target_path), "%s", next_fs_path);
+        logLine("nro-host: next NRO %s", target_path);
+        rc = fsInitialize();
+        if (R_FAILED(rc)) {
+            logLine("nro-host: fsInitialize for next NRO failed rc=0x%x",
+                    (u32)rc);
+            return result;
+        }
+        rc = fsdevMountSdmc();
+        if (R_FAILED(rc)) {
+            logLine("nro-host: fsdevMountSdmc for next NRO failed rc=0x%x",
+                    (u32)rc);
+            return result;
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     // Share the mounter's log directory without appending to the same file.
     logSetComponent("nro-host");
+    if (!g_heap_base) {
+        logLine("nro-host: process heap unavailable total=0x%llx used=0x%llx rc=0x%x/0x%x",
+                (unsigned long long)g_mem_total,
+                (unsigned long long)g_mem_used, g_mem_total_rc,
+                g_mem_used_rc);
+        return 1;
+    }
+    u64 sys_total = 0;
+    u64 sys_used = 0;
+    svcGetInfo(&sys_total, InfoType_SystemResourceSizeTotal,
+               CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&sys_used, InfoType_SystemResourceSizeUsed,
+               CUR_PROCESS_HANDLE, 0);
+    logLine("nro-host: memory total=0x%llx used=0x%llx sys=0x%llx/0x%llx",
+            (unsigned long long)g_mem_total,
+            (unsigned long long)g_mem_used,
+            (unsigned long long)sys_total, (unsigned long long)sys_used);
 
     u64 program_id = 0;
     Result rc = svcGetInfo(&program_id, InfoType_ProgramId,
@@ -395,174 +889,5 @@ int main(void) {
     if (titlePathIsNso(path)) {
         return launchSysModule(path);
     }
-
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        nroHostLog("cannot open target NRO");
-        return 6;
-    }
-    u8 header[0x80];
-    NroLayout layout;
-    if (!readExact(fd, header, sizeof(header)) ||
-        !parseNroHeader(header, &layout)) {
-        close(fd);
-        nroHostLog("target is not a loadable NRO0");
-        return 7;
-    }
-
-    u8* image = allocateAligned(layout.image_size);
-    if (!image) {
-        close(fd);
-        nroHostLog("out of memory for NRO image");
-        return 8;
-    }
-    if (lseek(fd, 0, SEEK_SET) != 0 ||
-        !readExact(fd, image, layout.image_size)) {
-        close(fd);
-        nroHostLog("cannot read NRO image");
-        return 9;
-    }
-    close(fd);
-
-    u8* bss = NULL;
-    if (layout.bss_size > 0u) {
-        bss = allocateAligned(layout.bss_size);
-        if (!bss) {
-            nroHostLog("out of memory for NRO bss");
-            return 10;
-        }
-        memset(bss, 0, layout.bss_size);
-    }
-    u8* stack = allocateAligned(NRO_STACK_BYTES);
-    if (!stack) {
-        nroHostLog("out of memory for NRO stack");
-        return 11;
-    }
-    size_t nro_heap_size = 0;
-    u8* nro_heap = allocateNroHeap(&nro_heap_size);
-    if (!nro_heap) {
-        nroHostLog("out of memory for NRO heap");
-        return 12;
-    }
-
-    // The log stays open through ldr:ro setup so its failures reach the SD
-    // log; it is closed just before the target NRO runs.
-    logLine("nro-host: SD mounted, target %s", path);
-
-    rc = ldrRoInitialize();
-    if (R_FAILED(rc)) {
-        logLine("nro-host: ldr:ro unavailable (donor must declare ldr:ro) "
-                "rc=0x%x", (u32)rc);
-        return 13;
-    }
-    logLine("nro-host: ldr:ro initialized");
-    u64 mapped = 0;
-    const u64 bss_address =
-        layout.bss_size > 0u ? (u64)(uintptr_t)bss : 0u;
-    rc = ldrRoLoadNro(&mapped, (u64)(uintptr_t)image, layout.image_size,
-                      bss_address, layout.bss_size);
-    if (R_FAILED(rc) || mapped == 0u) {
-        logLine("nro-host: NRO mapping failed rc=0x%x", (u32)rc);
-        return 14;
-    }
-    logLine("nro-host: NRO mapped at 0x%llx size=0x%x bss=0x%x",
-            (unsigned long long)mapped, layout.image_size,
-            layout.bss_size);
-
-    snprintf(g_argv, sizeof(g_argv), "%s", path);
-    ConfigEntry entries[16];
-    size_t count = 0;
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_MainThreadHandle,
-        .Flags = 0,
-        .Value = {threadGetCurHandle(), 0},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_ProcessHandle,
-        .Flags = 0,
-        .Value = {CUR_PROCESS_HANDLE, 0},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_AppletType,
-        .Flags = 0,
-        .Value = {AppletType_SystemApplication,
-                  EnvAppletFlags_ApplicationOverride},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_OverrideHeap,
-        .Flags = EntryFlag_IsMandatory,
-        .Value = {(u64)(uintptr_t)nro_heap, (u64)nro_heap_size},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_Argv,
-        .Flags = 0,
-        .Value = {0, (u64)(uintptr_t)g_argv},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_LastLoadResult,
-        .Flags = 0,
-        .Value = {0, 0},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_SyscallAvailableHint,
-        .Flags = 0,
-        .Value = {UINT64_MAX, UINT64_MAX},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_SyscallAvailableHint2,
-        .Flags = 0,
-        .Value = {UINT64_MAX, 0},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_RandomSeed,
-        .Flags = 0,
-        .Value = {randomGet64(), randomGet64()},
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_HosVersion,
-        .Flags = 0,
-        .Value = {NRO_HOST_HOS_VERSION, 0},
-    };
-    // The target's libnx initializes its own sm: connection in __appInit.
-    // A second RegisterClient for this PID fails, so pass the NRO host's live sm:
-    // session as an override: libnx's smInitialize uses it directly and skips
-    // RegisterClient, and leaves the handle open on exit.
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_OverrideService,
-        .Flags = 0,
-        .Value = {
-            smServiceNameToU64(smEncodeName("sm:")),
-            (u64)smGetServiceSession()->session,
-        },
-    };
-    /* RO allows one initialized session per PID. The NRO runs in the host's
-     * process, so it borrows the host's handle instead of reopening ldr:ro. */
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_OverrideService,
-        .Flags = 0,
-        .Value = {
-            smServiceNameToU64(smEncodeName("ldr:ro")),
-            (u64)ldrRoGetServiceSession()->session,
-        },
-    };
-    entries[count++] = (ConfigEntry){
-        .Key = EntryType_EndOfList,
-        .Flags = 0,
-        .Value = {(u64)(uintptr_t)g_loader_info, sizeof(g_loader_info)},
-    };
-
-    const u64 stack_top =
-        ((u64)(uintptr_t)(stack + NRO_STACK_BYTES)) & ~0xFull;
-    logLine("nro-host: entering NRO at 0x%llx",
-            (unsigned long long)mapped);
-
-    fsdevUnmountAll();
-    fsExit();
-    logClose();
-
-    const int result =
-        nroCallEntry(entries, ~0ull, mapped, stack_top);
-    logLine("nro-host: NRO returned %d", result);
-    logClose();
-    return result;
+    return runNro(path);
 }
