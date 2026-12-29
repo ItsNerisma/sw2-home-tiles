@@ -311,7 +311,7 @@ bool donorFetchInstalled(DonorNpdm* out) {
      * accepts; the ticket fallback registers title-key records (0x10).
      * Keep ES's store open until all CodeFS opens finish. On firmware 23.0.1
      * the fsp-srv and fsp-ldr objects resolve to the same FS core context B
-     * (verified across boots by the legacy mounter), so cmd 607 records
+     * (verified across boots), so cmd 607 records
      * inserted here are visible to the loader root without a list splice. */
     ticketProbeEsLicenses(g_candidate_ids, (u32)count);
     for (size_t i = 0; i < count; i++) {

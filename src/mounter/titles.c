@@ -46,7 +46,7 @@ static uint64_t g_title_base;
 static TitleEntry g_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_entry_count;
 /* Candidate buffers keep the previous state intact until a complete read
- * succeeds; they are static because the child stack is 0x5000 bytes. */
+ * succeeds; they are static because they are too large for the stack. */
 static TitleEntry g_candidate_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_candidate_entry_count;
 static TitleIdRecord g_ids[MOUNTER_TITLE_ID_COUNT];
@@ -599,7 +599,7 @@ static void addFile(const char* path, const struct stat* info) {
 /* Scans /switch (folder is "") or one of its direct subfolders. Returns false
  * when the directory cannot be listed. */
 static bool scanDirectory(const char* folder) {
-    /* One buffer set per depth: the child stack is too small for them. */
+    /* One buffer set per depth: they are too large for the stack. */
     static char dir_paths[2][NRO_TITLE_FS_PATH_MAX];
     static char full_paths[2][NRO_TITLE_FS_PATH_MAX];
     static char sd_paths[2][NRO_TITLE_FS_PATH_MAX];

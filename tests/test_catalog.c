@@ -1,3 +1,5 @@
+/* Drives the plugin catalog through homePoll() against a simulated console:
+ * the registry mock below remembers which titles are installed. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
@@ -11,16 +13,17 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "sw2log.h"
+#include "kaihen/donor_fetch.h"
+#include "kaihen/home.h"
 #include "mounter/donor.h"
 #include "mounter/registry.h"
-#include "mounter/sync.h"
+#include "mounter/titles.h"
 #include "shared/nca_mark.h"
 #include "shared/title_files.h"
 #include "shared/title_id.h"
 
-#define SYNC_TEST_ROOT "/tmp/home-tiles-sync"
-#define SYNC_TEST_DIR SYNC_TEST_ROOT "/switch/sw2-home-tiles/config"
+#define CATALOG_TEST_ROOT "/tmp/home-tiles-catalog"
+#define CATALOG_TEST_DIR CATALOG_TEST_ROOT "/switch/sw2-home-tiles/config"
 
 static size_t buildDonor(uint8_t* data);
 
@@ -28,25 +31,21 @@ static uint64_t g_registered[64];
 static uint8_t g_registered_content[64][NCA_COUNT][16];
 static size_t g_register_count;
 static uint64_t g_removed[64];
-static uint8_t g_removed_storage[64];
 static size_t g_remove_count;
 
 static MounterTitleRecord g_installed_records[16];
 static size_t g_installed_record_count;
-static uint64_t g_list_min;
-static uint64_t g_list_max;
 static bool g_list_incomplete;
 static bool g_unreadable_id_set;
-static uint64_t g_deleted_id;
 static uint64_t g_unreadable_id;
-static DonorNpdm g_donor;
-static long g_next_mtime = 1700000000;
-static uint64_t g_now_ms;
 static bool g_register_fails;
+/* The metadata is listed but registryCheckTitle finds a content missing. */
+static bool g_contents_missing;
 static size_t g_register_attempts;
 static size_t g_refresh_calls;
 static size_t g_refresh_last_count;
 static uint64_t g_refresh_last_ids[64];
+static long g_next_mtime = 1700000000;
 static uint64_t g_retracted[64];
 static size_t g_retract_count;
 
@@ -56,28 +55,50 @@ bool registryInitialize(void) {
 
 void registryExit(void) {}
 
+bool donorFetchInstalled(DonorNpdm* out) {
+    (void)out;
+    return false;
+}
+
+static int findInstalled(uint64_t title_id) {
+    for (size_t i = 0; i < g_installed_record_count; i++) {
+        if (g_installed_records[i].title_id == title_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* What the console does when the user deletes a title from the HOME Menu. */
+static void consoleDelete(uint64_t title_id) {
+    const int at = findInstalled(title_id);
+    assert(at >= 0);
+    g_installed_records[at] = g_installed_records[--g_installed_record_count];
+}
+
 size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
                                  MounterTitleRecord* out, size_t max,
                                  RegistryListReport* report) {
-    assert(out != NULL || max == 0u);
-    g_list_min = id_min;
-    g_list_max = id_max;
-    if (report) {
-        memset(report, 0, sizeof(*report));
-        report->incomplete = g_list_incomplete;
-        if (g_unreadable_id_set) {
-            const int index = titleIdIndexFor(id_min, g_unreadable_id);
-            if (index >= 0) {
-                report->unreadable[index] = true;
-            }
-        }
+    assert(id_min == MOUNTER_TITLE_ID_BASE && id_max > id_min);
+    assert(g_installed_record_count <= max);
+    report->incomplete = g_list_incomplete;
+    report->opened_mask = (uint8_t)(1u << REGISTRY_STORAGE_BUILTIN_USER);
+    if (g_unreadable_id_set) {
+        const int index = titleIdIndexFor(id_min, g_unreadable_id);
+        assert(index >= 0);
+        report->unreadable[index] = true;
+        report->occupied[index] = true;
     }
-    const size_t count =
-        g_installed_record_count < max ? g_installed_record_count : max;
-    for (size_t i = 0; i < count; i++) {
-        out[i] = g_installed_records[i];
-    }
-    return count;
+    memcpy(out, g_installed_records,
+           g_installed_record_count * sizeof(out[0]));
+    return g_installed_record_count;
+}
+
+bool registryListVisible(uint64_t base,
+                         bool visible[MOUNTER_TITLE_ID_COUNT]) {
+    (void)base;
+    memset(visible, 0, MOUNTER_TITLE_ID_COUNT * sizeof(visible[0]));
+    return true;
 }
 
 bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
@@ -93,47 +114,53 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
     }
     assert(g_register_count < 64u);
     g_registered[g_register_count] = title_id;
-    for (size_t i = 0; i < NCA_COUNT; i++) {
-        memcpy(g_registered_content[g_register_count][i], set->content_id[i],
-               16u);
-    }
-    g_register_count++;
     memset(out_info, 0, sizeof(*out_info));
     out_info->valid = true;
     out_info->storage_id = 4u;
     for (size_t i = 0; i < NCA_COUNT; i++) {
+        memcpy(g_registered_content[g_register_count][i], set->content_id[i],
+               16u);
         memcpy(out_info->content_id[i], set->content_id[i], 16u);
     }
+    g_register_count++;
+    int at = findInstalled(title_id);
+    if (at < 0) {
+        assert(g_installed_record_count < 16u);
+        at = (int)g_installed_record_count++;
+    }
+    g_installed_records[at].title_id = title_id;
+    g_installed_records[at].info = *out_info;
     return true;
 }
 
 RegistryPresence registryCheckTitle(uint64_t title_id,
                                     const RegisteredTitleInfo* info) {
     assert(info != NULL && info->valid);
-    return title_id == g_deleted_id ? REGISTRY_TITLE_DELETED
-                                    : REGISTRY_TITLE_INSTALLED;
+    return !g_contents_missing && findInstalled(title_id) >= 0
+               ? REGISTRY_TITLE_INSTALLED
+               : REGISTRY_TITLE_DELETED;
 }
 
 bool registryRemoveTitle(uint64_t title_id,
                          const RegisteredTitleInfo* info, char* err,
                          size_t err_cap) {
-    (void)err;
-    (void)err_cap;
+    if (err_cap > 0u) {
+        err[0] = '\0';
+    }
     assert(info != NULL && info->valid);
     assert(g_remove_count < 64u);
-    g_removed[g_remove_count] = title_id;
-    g_removed_storage[g_remove_count] = info->storage_id;
-    g_remove_count++;
+    g_removed[g_remove_count++] = title_id;
+    if (findInstalled(title_id) >= 0) {
+        consoleDelete(title_id);
+    }
     return true;
 }
 
 void registryRefreshMenu(const uint64_t* title_ids, size_t count) {
     g_refresh_calls++;
     g_refresh_last_count = count;
-    assert(count <= 64u);
-    for (size_t i = 0; i < count && title_ids; i++) {
-        g_refresh_last_ids[i] = title_ids[i];
-    }
+    assert(count > 0u && count <= 64u);
+    memcpy(g_refresh_last_ids, title_ids, count * sizeof(title_ids[0]));
 }
 
 bool registryRetractTile(uint64_t title_id, char* err, size_t err_cap) {
@@ -154,29 +181,27 @@ static void resetMocks(void) {
     g_register_count = 0u;
     g_remove_count = 0u;
     g_installed_record_count = 0u;
-    g_list_min = 0u;
-    g_list_max = 0u;
     g_list_incomplete = false;
     g_unreadable_id_set = false;
     g_unreadable_id = 0u;
-    g_deleted_id = 0u;
+    g_contents_missing = false;
     memset(g_registered, 0, sizeof(g_registered));
     memset(g_registered_content, 0, sizeof(g_registered_content));
     memset(g_removed, 0, sizeof(g_removed));
-    memset(g_removed_storage, 0, sizeof(g_removed_storage));
     memset(g_installed_records, 0, sizeof(g_installed_records));
 }
 
 static void writeFixtureDonor(void);
 
 static void resetFixture(void) {
-    assert(system("rm -rf '" SYNC_TEST_ROOT "'") == 0);
-    assert(mkdir(SYNC_TEST_ROOT, 0777) == 0);
-    assert(mkdir(SYNC_TEST_ROOT "/switch", 0777) == 0);
-    assert(mkdir(SYNC_TEST_ROOT "/switch/sw2-home-tiles", 0777) == 0);
-    assert(mkdir(SYNC_TEST_DIR, 0777) == 0);
-    assert(mkdir(SYNC_TEST_ROOT "/switch/apps", 0777) == 0);
-    assert(mkdir(SYNC_TEST_ROOT "/switch/webfile", 0777) == 0);
+    homeStop(0u);
+    assert(system("rm -rf '" CATALOG_TEST_ROOT "'") == 0);
+    assert(mkdir(CATALOG_TEST_ROOT, 0777) == 0);
+    assert(mkdir(CATALOG_TEST_ROOT "/switch", 0777) == 0);
+    assert(mkdir(CATALOG_TEST_ROOT "/switch/sw2-home-tiles", 0777) == 0);
+    assert(mkdir(CATALOG_TEST_DIR, 0777) == 0);
+    assert(mkdir(CATALOG_TEST_ROOT "/switch/apps", 0777) == 0);
+    assert(mkdir(CATALOG_TEST_ROOT "/switch/webfile", 0777) == 0);
     writeFixtureDonor();
     resetMocks();
 }
@@ -255,8 +280,8 @@ static void writeCodeInfo(const char* path) {
 static void writeFixtureDonor(void) {
     uint8_t donor[0x600];
     const size_t donor_size = buildDonor(donor);
-    writeFileDirect(SYNC_TEST_DIR "/donor.npdm", donor, donor_size, "wb");
-    writeCodeInfo(SYNC_TEST_DIR "/codeinfo.bin");
+    writeFileDirect(CATALOG_TEST_DIR "/donor.npdm", donor, donor_size, "wb");
+    writeCodeInfo(CATALOG_TEST_DIR "/codeinfo.bin");
 }
 
 static size_t buildDonor(uint8_t* data) {
@@ -372,10 +397,14 @@ static void unhideIndex(unsigned index) {
     assert(remove(path) == 0);
 }
 
-/* Polls at the normal pace. */
-static void pollOnce(void) {
-    g_now_ms += 5000u;
-    syncPoll(g_now_ms);
+/* Starts the plugin, or restarts it: installed titles are kept. */
+static void startCatalog(void) {
+    homeStop(0u);
+    assert(homeStart());
+}
+
+static uint32_t pollOnce(void) {
+    return homePoll(0u, true);
 }
 
 /* A change seen by one poll is applied by the next one. */
@@ -423,15 +452,13 @@ static void testScanAndMount(void) {
     makeNroFileFs("/switch/apps/._alpha.nro", "Junk", NULL);
     makeDirFs("/switch/apps/deep");
     makeNroFileFs("/switch/apps/deep/deep.nro", "Deep", NULL);
-    writeText(SYNC_TEST_ROOT "/switch/apps/readme.txt", "not an nro");
-    writeText(SYNC_TEST_ROOT "/switch/apps/broken.nso", "not an nso");
+    writeText(CATALOG_TEST_ROOT "/switch/apps/readme.txt", "not an nro");
+    writeText(CATALOG_TEST_ROOT "/switch/apps/broken.nso", "not an nso");
 
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 3u);
+    assert(g_installed_record_count == 3u);
     assert(g_remove_count == 0u);
-    assert(syncIsMounterTitle(TITLE_ID_FROM_INDEX(0u)));
-    assert(!syncIsMounterTitle(TITLE_ID_FROM_INDEX(0u) + 0x1000u));
 
     char ids[4096];
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
@@ -457,35 +484,29 @@ static void testSysModulesAndExclusions(void) {
     makeDirFs("/switch/daemon");
     writeNsoFs("/switch/daemon/homebrew.nso", true, false);
     writeNsoFs("/switch/loader.nso", true, true);
-    assert(syncInitialize(&g_donor));
+    makeNsoFileFs("/switch/tool.nso");
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     char ids[2048];
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
-    assert(strstr(ids, "\t/switch/daemon/homebrew.nso\tdaemon\t\n") != NULL);
+    assert(strstr(ids, "\t/switch/tool.nso\ttool\t\n") != NULL);
+    assert(strstr(ids, "homebrew.nso") == NULL);
     assert(strstr(ids, "loader.nso") == NULL);
-
-    /* A sys module needs a socket to reach the loader. */
-    DonorNpdm no_bsd = g_donor;
-    no_bsd.info.has_bsd_service = false;
-    g_register_count = 0u;
-    assert(syncInitialize(&no_bsd));
-    pollOnce();
-    assert(g_register_count == 0u);
-    printf("[PASS] sys modules and loader exclusion\n");
+    printf("[PASS] loader and sys modules get no tile\n");
 }
 
 static void testDeletedFromConsole(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 2u);
+    assert(g_installed_record_count == 2u);
 
-    g_deleted_id = TITLE_ID_FROM_INDEX(0u);
+    consoleDelete(TITLE_ID_FROM_INDEX(0u));
     pollOnce();
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_remove_count == 1u);
     char marker[NRO_TITLE_FS_PATH_MAX];
     markerPath(0u, marker, sizeof(marker));
@@ -493,13 +514,12 @@ static void testDeletedFromConsole(void) {
     readText(marker, text, sizeof(text));
     assert(strcmp(text, "/switch/apps/alpha.nro\n") == 0);
 
-    g_deleted_id = 0u;
     pollTwice();
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_register_count == 2u);
     unhideIndex(0u);
     pollOnce();
-    assert(syncMountedCount() == 2u);
+    assert(g_installed_record_count == 2u);
     assert(g_registered[2] == TITLE_ID_FROM_INDEX(0u));
     printf("[PASS] title deleted from the console stays hidden\n");
 }
@@ -515,12 +535,12 @@ static void testIdsCorruptAndManualReload(void) {
         "0400f00000200000\t/switch/apps/far.nro\tFar\t\n"
         "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n";
     writeIds(corrupt);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     /* A corrupt ids.txt is untrusted: no new id, nothing mounted, file
      * left untouched. */
     assert(g_register_count == 0u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     char ids[4096];
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
     assert(strcmp(ids, corrupt) == 0);
@@ -531,7 +551,7 @@ static void testIdsCorruptAndManualReload(void) {
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(1u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
 
     /* A second manual edit moves the path binding to title id 0. */
     writeIds("# header\n"
@@ -541,7 +561,7 @@ static void testIdsCorruptAndManualReload(void) {
     assert(g_removed[0] == TITLE_ID_FROM_INDEX(1u));
     assert(g_register_count == 2u);
     assert(g_registered[1] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     printf("[PASS] untrusted ids.txt and manual reload\n");
 }
 
@@ -551,22 +571,22 @@ static void testIdsTmpRecoveryAndRetry(void) {
     writeText(MOUNTER_IDS_TMP_PATH,
               "# header\n"
               "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     assert(access(MOUNTER_IDS_PATH, F_OK) == 0);
     assert(access(MOUNTER_IDS_TMP_PATH, F_OK) != 0);
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
 
     /* Failed ids.txt writes leave the old file untouched, hold back the new
      * association, and succeed on a later poll. */
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 1u);
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     char ids_before[1024];
     readText(MOUNTER_IDS_PATH, ids_before, sizeof(ids_before));
     makeNroFileFs("/switch/apps/retry.nro", "Retry", NULL);
@@ -574,7 +594,7 @@ static void testIdsTmpRecoveryAndRetry(void) {
     pollOnce(); /* observes the new file */
     pollOnce(); /* stable: assigns id1, but flush fails */
     assert(g_register_count == 1u);
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_remove_count == 0u);
     char ids_blocked[1024];
     readText(MOUNTER_IDS_PATH, ids_blocked, sizeof(ids_blocked));
@@ -583,7 +603,7 @@ static void testIdsTmpRecoveryAndRetry(void) {
     pollOnce();
     assert(g_register_count == 2u);
     assert(g_registered[1] == TITLE_ID_FROM_INDEX(1u));
-    assert(syncMountedCount() == 2u);
+    assert(g_installed_record_count == 2u);
     assert(g_remove_count == 0u);
     char ids[1024];
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
@@ -598,7 +618,7 @@ static void testAttributionRules(void) {
     /* Same path, new version: same id and updated identity. */
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", "OldAuthor");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
@@ -608,7 +628,7 @@ static void testAttributionRules(void) {
     assert(g_removed[0] == TITLE_ID_FROM_INDEX(0u));
     assert(g_register_count == 2u);
     assert(g_registered[1] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     pollOnce(); /* identity update is flushed on the next poll */
     assert(g_register_count == 2u);
     char ids[4096];
@@ -620,13 +640,13 @@ static void testAttributionRules(void) {
     /* Moved NRO with the same identity keeps id and updates the path. */
     resetFixture();
     makeNroFileFs("/switch/apps/moved.nro", "Moved App", "Auth");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     renameFs("/switch/apps/moved.nro", "/switch/webfile/moved.nro");
     pollTwice();
     assert(g_register_count == 2u);
     assert(g_registered[1] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
     assert(strstr(ids, "0400f00000000000\t/switch/webfile/moved.nro\t"
                        "Moved App\tAuth\n") != NULL);
@@ -641,13 +661,13 @@ static void testAttributionRules(void) {
     /* Moved and renamed NSO changes identity: new id, old association kept. */
     resetFixture();
     makeNsoFileFs("/switch/apps/old.nso");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     renameFs("/switch/apps/old.nso", "/switch/webfile/new.nso");
     pollTwice();
     assert(g_remove_count == 1u);
     assert(g_removed[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_register_count == 2u);
     assert(g_registered[1] == TITLE_ID_FROM_INDEX(1u));
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
@@ -661,7 +681,7 @@ static void testAttributionRules(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/copy1.nro", "Twin", "Auth");
     makeNroFileFs("/switch/apps/copy2.nro", "Twin", "Auth");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 2u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
@@ -676,12 +696,12 @@ static void testAttributionRules(void) {
     /* Hidden, then shown again: same id. */
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     hideIndex(0u);
     pollOnce();
     assert(g_remove_count == 1u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
     assert(strstr(ids, "0400f00000000000\t/switch/apps/alpha.nro") != NULL);
     unhideIndex(0u);
@@ -693,7 +713,7 @@ static void testAttributionRules(void) {
     removeFs("/switch/apps/alpha.nro");
     pollOnce();
     assert(g_remove_count == 2u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     pollTwice();
     assert(g_register_count == 3u);
@@ -703,7 +723,7 @@ static void testAttributionRules(void) {
     writeText(MOUNTER_HIDDEN_DIR "/ALPHA.NRO", "");
     pollOnce();
     assert(g_remove_count == 3u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     assert(remove(MOUNTER_HIDDEN_DIR "/ALPHA.NRO") == 0);
     pollOnce();
     assert(g_register_count == 4u);
@@ -713,7 +733,7 @@ static void testAttributionRules(void) {
     writeText(MOUNTER_HIDDEN_LIST_PATH, "# comment\n\n  ALPHA.NRO  \n");
     pollOnce();
     assert(g_remove_count == 4u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     assert(remove(MOUNTER_HIDDEN_LIST_PATH) == 0);
     pollOnce();
     assert(g_register_count == 5u);
@@ -732,33 +752,46 @@ static void testAdoption(void) {
     /* Capture the content ids built for unchanged.nro at title id 0. */
     resetFixture();
     makeNroFileFs("/switch/apps/unchanged.nro", "Unchanged", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
     uint8_t built_ids[NCA_COUNT][16];
     memcpy(built_ids, g_registered_content[0], sizeof(built_ids));
 
-    /* Orphan adopted title without a listed file is removed. */
+    /* An installed title without an association is left alone, and its id
+     * is not given to a new file. */
     resetFixture();
-    assert(syncInitialize(&g_donor));
+    makeNroFileFs("/switch/apps/new.nro", "New", NULL);
+    g_installed_records[0] =
+        makeRecord(TITLE_ID_FROM_INDEX(0u), 4u, dummy_ids);
+    g_installed_record_count = 1u;
+    startCatalog();
+    pollOnce();
+    assert(g_remove_count == 0u);
+    assert(g_register_count == 1u);
+    assert(g_registered[0] == TITLE_ID_FROM_INDEX(1u));
+    assert(g_installed_record_count == 2u);
+    char ids[2048];
+    readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
+    assert(strstr(ids, "0400f00000000000") == NULL);
+    assert(strstr(ids, "0400f00000002000\t/switch/apps/new.nro\tNew\t"
+                       "Homebrew\n") != NULL);
+    printf("[PASS] unknown installed title is left alone\n");
+
+    /* An associated title whose file is gone is removed. */
+    resetFixture();
+    writeIds("# header\n"
+             "0400f00000002000\t/switch/apps/gone.nro\tGone\tHomebrew\n");
     g_installed_records[0] =
         makeRecord(TITLE_ID_FROM_INDEX(1u), 4u, dummy_ids);
     g_installed_record_count = 1u;
-    syncAdoptInstalled();
-    assert(g_list_min == MOUNTER_TITLE_ID_BASE);
-    assert(g_list_max ==
-           MOUNTER_TITLE_ID_BASE +
-               (uint64_t)MOUNTER_TITLE_ID_COUNT *
-                   MOUNTER_TITLE_ID_STRIDE);
-    assert(syncMountedCount() == 1u);
-    assert(g_remove_count == 0u);
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     assert(g_remove_count == 1u);
     assert(g_removed[0] == TITLE_ID_FROM_INDEX(1u));
-    assert(g_removed_storage[0] == 4u);
-    printf("[PASS] adopted orphan removal\n");
+    printf("[PASS] adopted title without a file is removed\n");
 
     /* Unchanged adopted title re-registers idempotently, no removal. */
     resetFixture();
@@ -766,18 +799,17 @@ static void testAdoption(void) {
     writeIds("# header\n"
              "0400f00000000000\t/switch/apps/unchanged.nro\tUnchanged\t"
              "Homebrew\n");
-    assert(syncInitialize(&g_donor));
     g_installed_records[0] =
         makeRecord(TITLE_ID_FROM_INDEX(0u), 4u, built_ids);
     g_installed_record_count = 1u;
-    syncAdoptInstalled();
+    startCatalog();
     assert(g_register_count == 0u);
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     pollOnce();
     assert(g_remove_count == 0u);
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     pollOnce();
     assert(g_register_count == 1u); /* stat is now known, no rebuild */
     printf("[PASS] adopted unchanged re-register\n");
@@ -787,87 +819,31 @@ static void testAdoption(void) {
     makeNroFileFs("/switch/apps/changed.nro", "Changed", NULL);
     writeIds("# header\n"
              "0400f00000000000\t/switch/apps/changed.nro\tChanged\tHomebrew\n");
-    assert(syncInitialize(&g_donor));
     uint8_t old_ids[NCA_COUNT][16];
     memcpy(old_ids, built_ids, sizeof(old_ids));
     old_ids[0][0] ^= 0xFFu;
     g_installed_records[0] =
         makeRecord(TITLE_ID_FROM_INDEX(0u), 4u, old_ids);
     g_installed_record_count = 1u;
-    syncAdoptInstalled();
-    assert(syncMountedCount() == 1u);
+    startCatalog();
+    assert(g_installed_record_count == 1u);
     pollOnce();
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
     assert(g_remove_count == 1u);
     assert(g_removed[0] == TITLE_ID_FROM_INDEX(0u));
     printf("[PASS] adopted changed replacement\n");
-
-    /* An adopted title id is never reassigned to a new entry. */
-    resetFixture();
-    makeNroFileFs("/switch/apps/new.nro", "New", NULL);
-    assert(syncInitialize(&g_donor));
-    g_installed_records[0] =
-        makeRecord(TITLE_ID_FROM_INDEX(0u), 4u, dummy_ids);
-    g_installed_record_count = 1u;
-    syncAdoptInstalled();
-    pollOnce();
-    assert(g_register_count == 1u);
-    assert(g_registered[0] == TITLE_ID_FROM_INDEX(1u));
-    assert(syncMountedCount() == 1u);
-    assert(g_remove_count == 1u);
-    assert(g_removed[0] == TITLE_ID_FROM_INDEX(0u));
-    char ids[2048];
-    readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
-    assert(strstr(ids, "0400f00000000000") == NULL);
-    assert(strstr(ids, "0400f00000002000\t/switch/apps/new.nro\tNew\t"
-                       "Homebrew\n") != NULL);
-    printf("[PASS] adopted id is not reassigned\n");
-
-    /* A title outside the adoption range is ignored and never removed. */
-    resetFixture();
-    assert(syncInitialize(&g_donor));
-    g_installed_records[0] =
-        makeRecord(0x0100000000000000ull, 4u, dummy_ids);
-    g_installed_record_count = 1u;
-    syncAdoptInstalled();
-    assert(syncMountedCount() == 0u);
-    pollOnce();
-    assert(g_remove_count == 0u);
-    assert(syncMountedCount() == 0u);
-    printf("[PASS] out-of-range installation ignored\n");
-
-    /* Duplicate across storages: keep first, remove second. */
-    resetFixture();
-    assert(syncInitialize(&g_donor));
-    g_installed_records[0] =
-        makeRecord(TITLE_ID_FROM_INDEX(2u), 5u, dummy_ids);
-    g_installed_records[1] =
-        makeRecord(TITLE_ID_FROM_INDEX(2u), 4u, dummy_ids);
-    g_installed_record_count = 2u;
-    syncAdoptInstalled();
-    assert(syncMountedCount() == 1u);
-    uint64_t tid = 0;
-    uint8_t storage = 0;
-    assert(syncMountedInfo(0u, &tid, &storage));
-    assert(tid == TITLE_ID_FROM_INDEX(2u));
-    assert(storage == 5u);
-    assert(g_remove_count == 1u);
-    assert(g_removed[0] == TITLE_ID_FROM_INDEX(2u));
-    assert(g_removed_storage[0] == 4u);
-    printf("[PASS] duplicate storage handling\n");
 }
 
 static void testShutdown(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     makeNsoFileFs("/switch/apps/beta.nso");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 2u);
-    syncUnmountAll();
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 2u);
+    homeStop(0u);
     /* Shutdown retracts the records but keeps the contents: no full delete. */
     assert(g_retract_count == 2u);
     assert(g_remove_count == 0u);
@@ -877,20 +853,14 @@ static void testShutdown(void) {
 }
 
 static void assertMountedIds(uint64_t first, uint64_t second) {
-    assert(syncMountedCount() == 2u);
-    uint64_t tid0 = 0;
-    uint64_t tid1 = 0;
-    uint8_t storage0 = 0;
-    uint8_t storage1 = 0;
-    assert(syncMountedInfo(0u, &tid0, &storage0));
-    assert(syncMountedInfo(1u, &tid1, &storage1));
-    assert(tid0 == first);
-    assert(tid1 == second);
+    assert(g_installed_record_count == 2u);
+    assert(findInstalled(first) >= 0);
+    assert(findInstalled(second) >= 0);
 }
 
 static void testUploadStabilization(void) {
     resetFixture();
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     pollOnce();
@@ -910,12 +880,11 @@ static void testInterruptedRemovalIsRepaired(void) {
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     writeIds("# header\n"
              "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n");
-    assert(syncInitialize(&g_donor));
     g_installed_records[0] =
         makeRecord(TITLE_ID_FROM_INDEX(0u), 4u, stale_ids);
     g_installed_record_count = 1u;
-    g_deleted_id = TITLE_ID_FROM_INDEX(0u);
-    syncAdoptInstalled();
+    g_contents_missing = true;
+    startCatalog();
 
     /* A failed repair must not turn into a deletion by the user either. */
     g_register_fails = true;
@@ -927,86 +896,92 @@ static void testInterruptedRemovalIsRepaired(void) {
     pollOnce();
     assert(access(marker, F_OK) != 0);
     assert(g_register_count == 1u);
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
 
     /* Once repaired, a disappearance is a deletion again. */
+    g_contents_missing = false;
+    consoleDelete(TITLE_ID_FROM_INDEX(0u));
     pollOnce();
     assert(access(marker, F_OK) == 0);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     printf("[PASS] interrupted removal is repaired, not hidden\n");
 }
 
+static void pollTimes(unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        pollOnce();
+    }
+}
+
+/* On the host, install.c advances its clock by 5 s per poll. */
 static void testFailedMountBacksOff(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     g_register_fails = true;
-    const uint64_t start = g_now_ms;
-    syncPoll(start);
+    pollOnce();
     assert(g_register_attempts == 1u);
-    syncPoll(start + 4999u);
-    assert(g_register_attempts == 1u);
-    syncPoll(start + 5000u);
+    pollOnce(); /* 5 s later */
     assert(g_register_attempts == 2u);
-    syncPoll(start + 34999u);
+    pollTimes(5u);
     assert(g_register_attempts == 2u);
-    syncPoll(start + 35000u);
+    pollOnce(); /* 30 s later */
     assert(g_register_attempts == 3u);
-    syncPoll(start + 334999u);
+    pollTimes(59u);
     assert(g_register_attempts == 3u);
-    syncPoll(start + 335000u);
+    pollOnce(); /* 300 s later */
     assert(g_register_attempts == 4u);
-    syncPoll(start + 634999u);
+    pollTimes(59u);
     assert(g_register_attempts == 4u);
 
     /* A new version of the file is tried as soon as it has settled. */
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    startCatalog();
+    g_register_fails = true;
+    pollTimes(3u);
+    assert(g_register_attempts == 2u);
     g_register_fails = false;
     bumpMtimeFs("/switch/apps/alpha.nro");
-    syncPoll(start + 635000u - 2u);
-    assert(g_register_attempts == 4u);
-    syncPoll(start + 635000u - 1u);
-    assert(g_register_attempts == 5u);
-    assert(syncMountedCount() == 1u);
-    g_now_ms = start + 635000u;
+    pollOnce();
+    assert(g_register_attempts == 2u);
+    pollOnce();
+    assert(g_register_attempts == 3u);
+    assert(g_installed_record_count == 1u);
     printf("[PASS] failed mounts back off until the file changes\n");
 }
 
 static void testUpdatedNroKeepsTile(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 1u);
     bumpMtimeFs("/switch/apps/alpha.nro");
     pollTwice();
     assert(g_register_count == 1u);
     assert(g_remove_count == 0u);
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     printf("[PASS] an NRO update with the same metadata keeps its tile\n");
 }
 
 static void testSettlingPollDelay(void) {
     resetFixture();
-    assert(syncInitialize(&g_donor));
-    pollOnce();
-    assert(syncPollDelayMs() == 5000u);
+    startCatalog();
+    assert(pollOnce() == 5000u);
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    pollOnce();
-    assert(syncPollDelayMs() == 1000u);
-    pollOnce();
-    assert(syncMountedCount() == 1u);
-    assert(syncPollDelayMs() == 5000u);
+    assert(pollOnce() == 1000u);
+    assert(pollOnce() == 5000u);
+    assert(g_installed_record_count == 1u);
 
     /* A file that never settles only gets ten quick polls. */
     for (unsigned i = 0; i < 10u; i++) {
         bumpMtimeFs("/switch/apps/alpha.nro");
-        pollOnce();
-        assert(syncPollDelayMs() == 1000u);
+        assert(pollOnce() == 1000u);
     }
     for (unsigned i = 0; i < 3u; i++) {
         bumpMtimeFs("/switch/apps/alpha.nro");
-        pollOnce();
-        assert(syncPollDelayMs() == 5000u);
+        assert(pollOnce() == 5000u);
     }
     printf("[PASS] quick polls while a file settles are bounded\n");
 }
@@ -1015,7 +990,7 @@ static void testMenuRefreshBatched(void) {
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
     makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
 
     /* Two tiles mount in one poll: the menu is refreshed once, for both. */
     pollOnce();
@@ -1041,15 +1016,15 @@ static void testUnreadableFolder(void) {
     resetFixture();
     makeDirFs("/switch/locked");
     makeNroFileFs("/switch/locked/app.nro", "Locked", NULL);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
-    assert(syncMountedCount() == 1u);
-    assert(chmod(SYNC_TEST_ROOT "/switch/locked", 0000) == 0);
+    assert(g_installed_record_count == 1u);
+    assert(chmod(CATALOG_TEST_ROOT "/switch/locked", 0000) == 0);
     pollTwice();
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
     assert(g_register_count == 1u);
     assert(g_remove_count == 0u);
-    assert(chmod(SYNC_TEST_ROOT "/switch/locked", 0755) == 0);
+    assert(chmod(CATALOG_TEST_ROOT "/switch/locked", 0755) == 0);
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_remove_count == 0u);
@@ -1064,10 +1039,10 @@ static void testIdsUnreadableAtStartup(void) {
         "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n";
     writeIds(ids_text);
     assert(chmod(MOUNTER_IDS_PATH, 0000) == 0);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assert(g_register_count == 0u);
-    assert(syncMountedCount() == 0u);
+    assert(g_installed_record_count == 0u);
     char path[NRO_TITLE_PATH_MAX];
     assert(titleIdLookupPathInFile(MOUNTER_IDS_PATH,
                                    TITLE_ID_FROM_INDEX(0u),
@@ -1090,7 +1065,7 @@ static void setupTwoMountedTitles(char* ids_before, size_t cap) {
     writeIds("# header\n"
              "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n"
              "0400f00000002000\t/switch/apps/beta.nro\tBeta\tHomebrew\n");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     pollOnce();
     assertMountedIds(TITLE_ID_FROM_INDEX(0u), TITLE_ID_FROM_INDEX(1u));
     readText(MOUNTER_IDS_PATH, ids_before, cap);
@@ -1129,7 +1104,7 @@ static void testIdsUntrustedKeepsAssociations(void) {
     makeNroFileFs("/switch/apps/gamma.nro", "Gamma", NULL);
     pollOnce();
     pollOnce();
-    assert(syncMountedCount() == 2u);
+    assert(g_installed_record_count == 2u);
     assert(g_register_count == 2u);
     assert(g_remove_count == 0u);
     char ids_after[4096];
@@ -1159,15 +1134,15 @@ static void testIdsTmpCoexistenceAndRenameFailure(void) {
     writeText(MOUNTER_IDS_TMP_PATH,
               "# header\n"
               "0400f00000002000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n");
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     assert(access(MOUNTER_IDS_PATH, F_OK) == 0);
     assert(access(MOUNTER_IDS_TMP_PATH, F_OK) != 0);
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
+    assert(g_installed_record_count == 1u);
 
-    /* A failed recovery rename freezes writes and new ids and never touches
+    /* A failed recovery rename freezes writes and installs and never touches
      * ids.txt.tmp; the rename retried each poll succeeds once allowed. */
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
@@ -1177,21 +1152,18 @@ static void testIdsTmpCoexistenceAndRenameFailure(void) {
         "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\tHomebrew\n";
     writeText(MOUNTER_IDS_TMP_PATH, tmp_text);
     assert(chmod(MOUNTER_DIR, 0555) == 0);
-    assert(syncInitialize(&g_donor));
+    startCatalog();
     assert(access(MOUNTER_IDS_PATH, F_OK) != 0);
     assert(access(MOUNTER_IDS_TMP_PATH, F_OK) == 0);
     pollOnce();
-    assert(syncMountedCount() == 1u);
-    assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(g_register_count == 1u);
+    assert(g_register_count == 0u);
     assert(access(MOUNTER_IDS_PATH, F_OK) != 0);
     char tmp_read[1024];
     readText(MOUNTER_IDS_TMP_PATH, tmp_read, sizeof(tmp_read));
     assert(strcmp(tmp_read, tmp_text) == 0);
     pollOnce();
     pollOnce();
-    assert(g_register_count == 1u);
-    assert(syncMountedCount() == 1u);
+    assert(g_register_count == 0u);
     readText(MOUNTER_IDS_TMP_PATH, tmp_read, sizeof(tmp_read));
     assert(strcmp(tmp_read, tmp_text) == 0);
     assert(chmod(MOUNTER_DIR, 0755) == 0);
@@ -1199,7 +1171,7 @@ static void testIdsTmpCoexistenceAndRenameFailure(void) {
     assert(access(MOUNTER_IDS_PATH, F_OK) == 0);
     assert(access(MOUNTER_IDS_TMP_PATH, F_OK) != 0);
     assert(g_register_count == 2u);
-    assert(syncMountedCount() == 2u);
+    assert(g_installed_record_count == 2u);
     char ids[2048];
     readText(MOUNTER_IDS_PATH, ids, sizeof(ids));
     assert(strstr(ids, "0400f00000000000\t/switch/apps/alpha.nro\tAlpha\t"
@@ -1209,53 +1181,33 @@ static void testIdsTmpCoexistenceAndRenameFailure(void) {
     printf("[PASS] ids.txt.tmp coexistence and frozen recovery rename\n");
 }
 
-static void testAdoptionIncomplete(void) {
-    /* Simulated list failure disables new ids for the session. */
+static void testListingProblems(void) {
+    /* Without a complete listing, no id is assigned and nothing installed. */
     resetFixture();
     makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
     g_list_incomplete = true;
-    syncAdoptInstalled();
-    pollOnce();
-    assert(g_register_count == 0u);
-    assert(syncMountedCount() == 0u);
-    assert(access(MOUNTER_IDS_PATH, F_OK) != 0);
-    pollOnce();
+    startCatalog();
+    pollTwice();
     assert(g_register_count == 0u);
     assert(access(MOUNTER_IDS_PATH, F_OK) != 0);
-
-    /* An unreadable listed title also disables new ids. */
-    resetFixture();
-    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
-    g_unreadable_id_set = true;
-    g_unreadable_id = TITLE_ID_FROM_INDEX(0u);
-    syncAdoptInstalled();
-    pollOnce();
-    assert(g_register_count == 0u);
-    assert(syncMountedCount() == 0u);
-    assert(access(MOUNTER_IDS_PATH, F_OK) != 0);
-
-    /* No listing error (for example an unopened storage) leaves rule 3 on. */
-    resetFixture();
-    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
-    assert(syncInitialize(&g_donor));
-    syncAdoptInstalled();
+    g_list_incomplete = false;
     pollOnce();
     assert(g_register_count == 1u);
     assert(g_registered[0] == TITLE_ID_FROM_INDEX(0u));
-    assert(syncMountedCount() == 1u);
-    printf("[PASS] incomplete adoption disables new title ids\n");
+
+    /* The id of a title that cannot be read is not reused. */
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    g_unreadable_id_set = true;
+    g_unreadable_id = TITLE_ID_FROM_INDEX(0u);
+    startCatalog();
+    pollOnce();
+    assert(g_register_count == 1u);
+    assert(g_registered[0] == TITLE_ID_FROM_INDEX(1u));
+    printf("[PASS] listing problems never reuse an installed id\n");
 }
 
 int main(void) {
-    resetFixture();
-
-    assert(donorScan(SYNC_TEST_ROOT, &g_donor));
-    assert(g_donor.has_code_info);
-    assert(syncInitialize(&g_donor));
-    assert(syncMountedCount() == 0);
-
     testScanAndMount();
     testSysModulesAndExclusions();
     testDeletedFromConsole();
@@ -1274,9 +1226,9 @@ int main(void) {
     testIdsUnreadableAtStartup();
     testIdsUntrustedKeepsAssociations();
     testIdsTmpCoexistenceAndRenameFailure();
-    testAdoptionIncomplete();
+    testListingProblems();
 
-    assert(system("rm -rf " SYNC_TEST_ROOT) == 0);
-    printf("[PASS] sync titles, ids, attribution, adoption, shutdown\n");
+    homeStop(0u);
+    assert(system("rm -rf " CATALOG_TEST_ROOT) == 0);
     return 0;
 }

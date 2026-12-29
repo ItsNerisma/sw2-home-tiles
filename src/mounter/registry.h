@@ -89,7 +89,3 @@ typedef enum {
 /* Checks that what registryRegisterTitle wrote is still installed. */
 RegistryPresence registryCheckTitle(uint64_t title_id,
                                     const RegisteredTitleInfo* info);
-
-/* Diagnostic only: logs the NCM content meta, NS application record and
- * application control data (NACP + icon) for one installed title. */
-void registryProbeTitle(uint64_t title_id, uint8_t storage_id);

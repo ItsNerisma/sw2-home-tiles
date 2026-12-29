@@ -30,8 +30,8 @@ typedef struct {
     bool title_id_persisted;
 } TitleEntry;
 
-/* The catalog owns no installation policy. The legacy mounter restricts IDs
- * to its donor. Pass NULL for classify_nso to scan only NROs. */
+/* The catalog owns no installation policy. allows_id restricts IDs to
+ * the donor's range. Pass NULL for classify_nso to scan only NROs. */
 bool titlesInitialize(uint64_t title_base, bool (*allows_id)(uint64_t),
                       NsoKind (*classify_nso)(const char*));
 

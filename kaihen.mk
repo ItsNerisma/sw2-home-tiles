@@ -21,7 +21,7 @@ KAIHEN_PLUGIN_SRC := src/kaihen/plugin.c src/kaihen/heap.c \
     src/mounter/power.c src/mounter/tickets.c src/mounter/ticket.c \
     $(KAIHEN_CATALOG_SRC) src/mounter/registry.c \
     src/mounter/fs_patch_code.c
-# The plugin embeds the same NRO host as the legacy mounter.
+# The plugin embeds the NRO host in the tile of each NRO.
 KAIHEN_BLOB_OBJ := $(BUILD)/obj/mounter/nro_host_blob.o
 KAIHEN_HEADERS := $(wildcard src/kaihen/*.h src/shared/*.h src/mounter/*.h) kaihen.mk Makefile
 

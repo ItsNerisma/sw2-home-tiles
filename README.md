@@ -15,7 +15,7 @@ A kaiHEN plugin that gives each homebrew in your `switch` folder its own HOME ti
 ![Switch 2 HOME Menu with the tiles of two homebrew, WebFile Manager and Home Tiles](docs/home-menu.jpg)
 
 > [!WARNING]
-> Experimental, for firmware 23.0.1 only. The plugin patches the system in memory and writes to the console's title database. Keep backups, and do not run the legacy mounter alongside it.
+> Experimental, for firmware 23.0.1 only. The plugin patches the system in memory and writes to the console's title database. Keep backups.
 
 ## Install
 
@@ -65,10 +65,10 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 
 | Command | Result |
 | --- | --- |
+| `make` | The plugin and the companion |
 | `make kaihen` | The plugin, `build/kaihen/plugins/sw2-home-tiles/sw2-home-tiles.nso` |
 | `make manager` | The companion, `build/sw2-tile-manager.nro` |
 | `make check test` | Syntax checks and host tests, which cannot verify HOME behavior on hardware |
-| `make` | The legacy CivSwitchNativeLoader mounter |
 
 `make kaihen` downloads a pinned [okaihen](https://github.com/HerXayah/okaihen/tree/f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb) library.
 

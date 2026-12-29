@@ -20,5 +20,5 @@ bool fsPatchPoll(void);
 bool fsPatchFailed(void);
 
 /* Closes the RO/HEN sessions. Retained FS patches stay active until FS
- * exits, matching the legacy mounter's lifetime. */
+ * exits. */
 void fsPatchStop(void);

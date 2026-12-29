@@ -11,8 +11,8 @@
 #include <string.h>
 
 u32 __nx_applet_type = AppletType_None;
-/* heap.c replaces __libnx_initheap to try the legacy mounter's 32 MiB and
- * smaller budgets when the shared system pool refuses it. */
+/* heap.c replaces __libnx_initheap to try 32 MiB, then smaller budgets when
+ * the shared system pool refuses it. */
 void __appInit(void) {}
 void __appExit(void) {}
 

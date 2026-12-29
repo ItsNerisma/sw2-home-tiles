@@ -3,7 +3,7 @@
 #include <switch.h>
 
 static const size_t g_heap_candidates[] = {
-    0x2000000u, /* 32 MiB: the legacy mounter budget */
+    0x2000000u, /* 32 MiB */
     0x1800000u, /* 24 MiB */
     0x1000000u, /* 16 MiB */
     0xc00000u,  /* 12 MiB */
