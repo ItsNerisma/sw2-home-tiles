@@ -2,7 +2,6 @@
 #include "heap.h"
 #include "home.h"
 #include "install.h"
-#include "menu.h"
 #include "mounter/power.h"
 #include "running.h"
 #include "shared/title_files.h"
@@ -17,59 +16,25 @@ u32 __nx_applet_type = AppletType_None;
 void __appInit(void) {}
 void __appExit(void) {}
 
-_Static_assert(sizeof(TileReply) <= KAIHEN_PLUGIN_MESSAGE_SIZE, "reply too large");
-
-static bool g_active;
 static bool g_shutdown;
 static uint64_t g_running_id;
-static Mutex g_lock;
-static TileRouter g_router;
 
+// kaiHEN needs a running service to ask the plugin to stop. The plugin has no
+// commands of its own.
 static Result dispatch(u32 command, const void* input, size_t input_size,
                        void* output, size_t* output_size, void* context) {
+    (void)command;
+    (void)input;
+    (void)input_size;
+    (void)output;
+    (void)output_size;
     (void)context;
-    if (command != TILE_ROUTE_COMMAND || input_size < sizeof(TileRequest)) {
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    }
-    TileRequest request;
-    TileReply reply = {0};
-    memcpy(&request, input, sizeof(request));
-    mutexLock(&g_lock);
-    const bool ok = g_shutdown || !g_active || tileRoute(&g_router, &request, &reply);
-    if (ok && !request.offset) {
-        if (reply.action == TILE_LAUNCH_NRO &&
-            !homeCanLaunch(request.program_id, g_router.path)) {
-            // Never hand the launcher a file mid-upload or a remapped ID
-            // until the scanner has accepted the new binding.
-            g_router.next_offset = 0;
-            reply = (TileReply){0};
-        }
-        logLine("launcher: title=%016llx pid=%llu action=%u",
-                (unsigned long long)request.program_id,
-                (unsigned long long)request.pid, (unsigned)reply.action);
-    }
-    mutexUnlock(&g_lock);
-    if (!ok) {
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    }
-    memcpy(output, &reply, sizeof(reply));
-    *output_size = sizeof(reply);
-    return 0;
+    return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 }
 
-static void shutdownMenu(void) {
-    mutexLock(&g_lock);
+static void removeTiles(void) {
     g_shutdown = true;
     homeStop(g_running_id);
-    if (g_active) {
-        if (menuRestore()) {
-            logLine("plugin: restored original hbmenu");
-            g_active = false;
-        } else {
-            logLine("plugin: restore failed; check " TILE_ORIGINAL_MENU);
-        }
-    }
-    mutexUnlock(&g_lock);
 }
 
 #define DONOR_FETCH_TIMEOUT_MS 15000ull
@@ -80,7 +45,6 @@ static uint64_t nowMs(void) {
 
 static Result runService(Handle ready, Handle control) {
     static PluginService service;
-    mutexInit(&g_lock);
     Result rc = pluginServiceStart(&service, control, dispatch, NULL);
     if (R_FAILED(rc)) {
         return rc;
@@ -100,13 +64,9 @@ static Result runService(Handle ready, Handle control) {
         bool fs_ready = false;
         uint64_t donor_deadline_ms = 0;
 
-        mutexLock(&g_lock);
-        if (!menuActivate(&g_active)) {
-            logLine("plugin: proxy activation failed; check menu and backup files");
-        }
         if (homePrepareDirectories()) {
             if (installStart(MOUNTER_SD_PREFIX)) {
-                scanning = homeStart(g_active);
+                scanning = homeStart();
                 nso = scanning && installAvailable();
                 catalog_started = true;
             } else {
@@ -116,7 +76,6 @@ static Result runService(Handle ready, Handle control) {
                 donor_pending = true;
             }
         }
-        mutexUnlock(&g_lock);
         if (catalog_started && nso) {
             fsPatchStart();
             fs_started = true;
@@ -125,9 +84,9 @@ static Result runService(Handle ready, Handle control) {
             fs_started = true;
             donor_deadline_ms = nowMs() + DONOR_FETCH_TIMEOUT_MS;
         }
-        logLine("plugin: ready, proxy=%d PSC=%d scan=%d nso=%d pending=%d "
+        logLine("plugin: ready, PSC=%d scan=%d nso=%d pending=%d "
                 "heap=%uKiB",
-                g_active, power, scanning, nso, donor_pending,
+                power, scanning, nso, donor_pending,
                 (unsigned)(pluginHeapBytes() / 1024u));
         uint64_t next_poll_ms = 0;
         while (!g_shutdown) {
@@ -163,11 +122,9 @@ static Result runService(Handle ready, Handle control) {
                         fs_started = false;
                         fs_ready = false;
                     }
-                    mutexLock(&g_lock);
-                    scanning = homeStart(g_active);
+                    scanning = homeStart();
                     nso = scanning && installAvailable();
                     catalog_started = true;
-                    mutexUnlock(&g_lock);
                     logLine("plugin: catalog ready, scan=%d nso=%d", scanning,
                             nso);
                     next_poll_ms = 0;
@@ -176,11 +133,9 @@ static Result runService(Handle ready, Handle control) {
             const uint64_t now_ms = nowMs();
             if (catalog_started && now_ms >= next_poll_ms) {
                 const uint64_t running_id = runningApplicationId();
-                mutexLock(&g_lock);
                 g_running_id = running_id;
                 const uint32_t delay_ms = homePoll(running_id,
                                                    nso && fs_ready);
-                mutexUnlock(&g_lock);
                 next_poll_ms = nowMs() + delay_ms;
             }
             rc = waitSingleHandle(exit_event, 200000000ull);
@@ -189,12 +144,12 @@ static Result runService(Handle ready, Handle control) {
             }
             rc = 0;
             if (power) {
-                powerPoll(shutdownMenu);
+                powerPoll(removeTiles);
             }
         }
         fsPatchStop();
         if (!g_shutdown) {
-            shutdownMenu();
+            removeTiles();
         }
         powerExit();
     }

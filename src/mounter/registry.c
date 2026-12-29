@@ -162,16 +162,6 @@ bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]) {
     return false;
 }
 
-bool registryPublishExisting(const MounterTitleRecord* record) {
-    if (!record || registryCheckTitle(record->title_id, &record->info) !=
-                   REGISTRY_TITLE_INSTALLED) {
-        return false;
-    }
-    const NcmContentMetaKey key = applicationMetaKey(record->title_id);
-    return R_SUCCEEDED(pushApplicationRecord(record->title_id, &key,
-                       (NcmStorageId)record->info.storage_id));
-}
-
 static Result deleteApplicationRecord(uint64_t title_id) {
     if (!g_app_manager_ready) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);

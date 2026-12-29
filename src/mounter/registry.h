@@ -56,9 +56,6 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
  * never be treated as evidence that an application record is missing. */
 bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]);
 
-/* Publish an already installed title without modifying its content or meta. */
-bool registryPublishExisting(const MounterTitleRecord* record);
-
 /* Writes the three NCAs through the NCM placeholder flow, sets and commits
  * the content meta, then pushes the NS application record. Tries SdCard
  * first and BuiltInUser second. */

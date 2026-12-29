@@ -161,11 +161,6 @@ bool registryListVisible(uint64_t base,
     return true;
 }
 
-bool registryPublishExisting(const MounterTitleRecord* record) {
-    (void)record;
-    return false;
-}
-
 bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
                            RegisteredTitleInfo* out_info, char* err,
                            size_t err_cap) {
