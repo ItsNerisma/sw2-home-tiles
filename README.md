@@ -27,7 +27,6 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
    | --- | --- |
    | `sw2-home-tiles.nso`, the plugin | `/kaihen/plugins/sw2-home-tiles/` |
    | `sw2-tile-manager.nro`, the companion (optional) | `/switch/sw2-home-tiles/` |
-   | `sw2-tile-launcher.nro`, only for the optional hbmenu proxy | `/kaihen/plugins/sw2-home-tiles/` |
 
 2. Put your homebrew in `/switch` or one folder below it.
 3. Restart the console.
@@ -66,7 +65,7 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 
 | Command | Result |
 | --- | --- |
-| `make kaihen` | The plugin and its launcher, in `build/kaihen/plugins/sw2-home-tiles/` |
+| `make kaihen` | The plugin, `build/kaihen/plugins/sw2-home-tiles/sw2-home-tiles.nso` |
 | `make manager` | The companion, `build/sw2-tile-manager.nro` |
 | `make check test` | Syntax checks and host tests, which cannot verify HOME behavior on hardware |
 | `make` | The legacy CivSwitchNativeLoader mounter |
