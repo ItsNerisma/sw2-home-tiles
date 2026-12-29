@@ -4,7 +4,7 @@
 
 **Launch Switch 2 homebrew directly from the HOME Menu.**
 
-[Everyday use](#everyday-use) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Everyday use](#everyday-use) · [Uninstall](#uninstall) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 </div>
 
@@ -13,7 +13,7 @@ The kaiHEN plugin watches the `switch` folder on your SD card. Each supported ap
 ![Switch 2 HOME Menu with the WebFile Manager homebrew tile selected](docs/home-menu.jpg)
 
 > [!WARNING]
-> This experimental build targets firmware 23.0.1. It changes system behavior in memory and writes to the console's title database. Stopping the plugin does not undo all changes. Keep backups and do not run the legacy mounter alongside it.
+> This experimental build targets firmware 23.0.1. It changes system behavior in memory and writes to the console's title database. On first boot it automatically creates a HOME tile for **every** supported NRO/NSO under `/switch` (and one folder below it) unless pre-excluded in `hidden.txt`, and simply deleting the plugin does not remove those tiles or their installed content. Keep backups and do not run the legacy mounter alongside it.
 
 ## Install
 
@@ -23,8 +23,9 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) build on the con
 2. Put the plugin `sw2-home-tiles.nso` in `/kaihen/plugins/sw2-home-tiles/` on the SD card.
 3. If you use the optional hbmenu proxy, also put the launcher `sw2-tile-launcher.nro` in `/kaihen/plugins/sw2-home-tiles/`. It is a helper for that proxy, not a homebrew to mount.
 4. Put the homebrew NRO and NSO files you want as tiles in `/switch` or one folder below it. Home Tiles does not scan `/kaihen`.
-5. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
-6. Restart the console.
+5. *(Recommended before first boot)* If you have many homebrews in `/switch` and do not want all of them added to HOME at once, create `/switch/sw2-home-tiles/config/hidden.txt` first and list any filenames you want skipped (one per line).
+6. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
+7. Restart the console.
 
 ## Everyday use
 
@@ -50,7 +51,21 @@ Removing an NRO hides its tile but leaves the installed content on the console. 
 
 A normal console shutdown removes the tiles the plugin added. The installed content stays on the console, and the tiles return the next time the plugin starts.
 
+## Uninstall
+
+Deleting `/kaihen/plugins/sw2-home-tiles/` alone does **not** remove titles already written to the console's title database. Without the plugin's FS patches running, any remaining HOME tiles will appear corrupted and stay on HOME.
+
+To remove the plugin cleanly:
+
+1. Close any running homebrew launched from a tile.
+2. While the plugin is still installed, either hide/remove the NROs and NSOs or shut the console down cleanly so the plugin retracts its HOME records.
+3. Remove `/kaihen/plugins/sw2-home-tiles/` from the SD card (if you enabled the optional hbmenu proxy, let a clean plugin stop restore `/hbmenu.nro` first).
+4. Remove `/switch/sw2-home-tiles/` once you no longer need `ids.txt` or logs.
+5. **Remove installed content / leftover tiles from the console:** Because a normal shutdown only retracts the HOME record for NRO tiles (leaving their NCM content installed), and removing the plugin early leaves the HOME records behind as corrupted tiles, delete any remaining `sw2-home-tiles` titles (`0x0400F00000000000`+ range, or rebased to your donor's ACID range) using **System Settings → Data Management → Software** or a homebrew title manager such as **Sphaira**.
+
 ## Troubleshooting
+
+**HOME menu is flooded or corrupted tiles remain after deleting the plugin.** `sw2-home-tiles` scans `/switch` opt-out by default and registers titles in Horizon's NCM/NS database, so deleting the plugin directory leaves those records behind. Delete the remaining tiles through **System Settings → Data Management → Software** or a title manager (such as **Sphaira**), and see [Uninstall](#uninstall).
 
 **One app is missing.** Check the folder depth. The plugin skips `/switch/Tools/Example/Example.nro` and does not support system modules. Close the app before replacing or removing it.
 
