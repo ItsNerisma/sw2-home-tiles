@@ -12,10 +12,9 @@
  * layer keyed with the console header key: FUN_00008ac0 calls the transform
  * object built at 0x2e180 (vtable 0x2ac198, method 0x35aa0). Installed NCAs
  * store the first 0xC00 bytes XTS-encrypted; our NCAs keep that header
- * plaintext, so the decrypt garbles "NCA3" before the hdr1/hdr2 bypasses.
- * Keep the pacibsp entry (PAC/BTI landing pad) and turn the body after it
- * into `mov w0, wzr; retab`: the transform reports success and leaves the
- * buffer unchanged. This vtable is used only by this header layer. */
+ * plaintext. FUN_00035aa0 is patched with a branch to a cave: Home Tiles
+ * blocks return 0 without transforming, every other block replays the stock
+ * prologue and XTS decryption. */
 #define FS_PATCH_HDRCRYPTO_OFFSET 0x35aa4u
 #define FS_PATCH_HDRCRYPTO_EXPECTED 0xd10283ffu /* sub sp, sp, #0xa0 */
 #define FS_PATCH_HDRCRYPTO_RETURN_OFFSET 0x35aa8u
@@ -23,29 +22,27 @@
     0xa9067bfdu /* stp x29, x30, [sp, #96] */
 #define FS_PATCH_HDRCRYPTO_BYPASS 0x2a1f03e0u /* mov w0, wzr */
 #define FS_PATCH_HDRCRYPTO_RET 0xd65f0fffu     /* retab */
-/* FUN_002007c0 verifies an NCA header with RSA/PKCS#1 v1.5 + SHA-256
- * (the epilogue returns the boolean result in w0 from w20). Its callers in
- * FUN_00200240 test bit 0 through `(result & 1) == 0`. This is the second
- * sign1 verifier in FS: the hdr1 site above only covers FUN_002dfe0, while
- * the header check reached from FUN_000fd9a0 calls FUN_002007c0 at
- * 0x200d6c. Force the boolean result to 1 by replacing the epilogue
- * `mov w0, w20` with `mov w0, #1`. */
+/* FUN_002007c0 verifies an NCA header with RSA/PKCS#1 v1.5 + SHA-256. Its
+ * epilogue word is read only to reject legacy patched FS states; it is left
+ * at stock so non-Home-Tiles verification is untouched. */
 #define FS_PATCH_VERIFYHDR_OFFSET 0x200e48u
 #define FS_PATCH_VERIFYHDR_EXPECTED 0x2a1403e0u /* mov w0, w20 */
 #define FS_PATCH_VERIFYHDR_PATCHED 0x52800020u  /* mov w0, #1 */
-/* FUN_0002de60 dispatches the NCA reader: mode 0 -> FUN_002dfe0 (whose
- * sign1/sign2 branches hdr1/hdr2 NOP) and mode 1 -> FUN_002fac0 (strict
- * Switch 2 RSA-3072 PSS header checks, which no hdr patch covers). This is
- * SeedSwap's "NCA reader" patch (plugin/source/sig.c READER): when mode 1
- * fails it retries with mode 0 and marks the output object's byte 3. */
+/* FUN_0002de60 dispatches the NCA reader: mode 0 -> FUN_002dfe0 (hdr1/hdr2
+ * bypass signature rejection only for Home Tiles) and mode 1 -> FUN_002fac0
+ * (Switch 2 RSA-3072 PSS checks). This is SeedSwap's "NCA reader" patch:
+ * when mode 1 fails it retries with mode 0 and marks the output object's
+ * byte 3. Stock titles depend on this fallback, so it stays global. */
 #define FS_PATCH_READER_OFFSET 0x2de60u
 #define FS_PATCH_READER_EXPECTED 0xd503237fu /* pacibsp */
 #define FS_PATCH_CODEINFO_OFFSET 0x1e8b34u
-/* FUN_0011bf90 (fsp-srv cmd 607, RegisterExternalKey) calls
- * FUN_000df630(policy, 0x24), which needs the policy bits 63 and 28, then
- * `tbz w0, #0, denied`. RO's FS policy has bit 63 (loader patch) but not
- * bit 28, so turn the branch into a NOP and let cmd 607 always reach
- * FUN_000e8740. */
+/* FUN_00101eb0 (OpenSdCardFileSystem) rejects the migration NPDM policy at
+ * 0x101f0c; the NOP keeps the SD filesystem open for Home Tiles. */
+#define FS_PATCH_GATE_OFFSET 0x101f0cu
+#define FS_PATCH_GATE_EXPECTED 0x54000181u
+/* FUN_0011bf90 (fsp-srv cmd 607, RegisterExternalKey) tests policy
+ * permission 0x24 at 0x11bfe4; the NOP lets donor acquisition register
+ * external keys through its own FS session. */
 #define FS_PATCH_EXTERNALKEY_OFFSET 0x11bfe4u
 /* FUN_001631e0 (mount registry) refuses a second mount of a save with 0xe02
  * ("resource already in use") when the existing mount object already carries
@@ -279,7 +276,7 @@ static Result findFsText(Handle process, u64* base, u64* size) {
 }
 
 static bool isCaveTerminator(u32 word) {
-    return word == 0xd65f03c0u || word == 0xd65f0fffu ||
+    return word == 0u || word == 0xd65f03c0u || word == 0xd65f0fffu ||
            word == 0xd65f0bffu || (word & 0xfc000000u) == ARM_B ||
            (word & 0xfffffc1fu) == 0xd61f0000u;
 }
@@ -1111,6 +1108,17 @@ bool fsPatchWriteWord(Handle fs_process, u64 address, u32 expected,
         fsWriteCode(fs_process, address, &expected, &replacement, 4u));
 }
 
+static bool addAvoidCaves(u64* avoid, size_t capacity, size_t* count,
+                          const u64* caves, size_t cave_count) {
+    if (!avoid || !count || !caves || *count > capacity ||
+        cave_count > capacity - *count) {
+        return false;
+    }
+    memcpy(avoid + *count, caves, cave_count * sizeof(*caves));
+    *count += cave_count;
+    return true;
+}
+
 bool fsPatchApply(Handle fs_process) {
     if (fs_process == INVALID_HANDLE) {
         return false;
@@ -1132,6 +1140,7 @@ bool fsPatchApply(Handle fs_process) {
     const u64 verifyhdr = base + FS_PATCH_VERIFYHDR_OFFSET;
     const u64 reader = base + FS_PATCH_READER_OFFSET;
     const u64 codeinfo = base + FS_PATCH_CODEINFO_OFFSET;
+    const u64 gate = base + FS_PATCH_GATE_OFFSET;
     const u64 externalkey = base + FS_PATCH_EXTERNALKEY_OFFSET;
     const u64 bypass = base + FS_PATCH_BYPASS_OFFSET;
     const u64 keep = base + FS_PATCH_KEEP_OFFSET;
@@ -1144,6 +1153,7 @@ bool fsPatchApply(Handle fs_process) {
         FS_PATCH_VERIFYHDR_OFFSET + 4u > size ||
         FS_PATCH_READER_OFFSET + 4u > size ||
         FS_PATCH_CODEINFO_OFFSET + 4u > size ||
+        FS_PATCH_GATE_OFFSET + 4u > size ||
         FS_PATCH_EXTERNALKEY_OFFSET + 4u > size ||
         FS_PATCH_BYPASS_OFFSET + 4u > size ||
         FS_PATCH_KEEP_OFFSET + 4u > size ||
@@ -1161,6 +1171,7 @@ bool fsPatchApply(Handle fs_process) {
     u32 verifyhdr_word = 0;
     u32 reader_word = 0;
     u32 codeinfo_word = 0;
+    u32 gate_word = 0;
     u32 externalkey_word = 0;
     u32 bypass_word = 0;
     u32 keep_word = 0;
@@ -1172,6 +1183,7 @@ bool fsPatchApply(Handle fs_process) {
         R_FAILED(readWord(fs_process, verifyhdr, &verifyhdr_word)) ||
         R_FAILED(readWord(fs_process, reader, &reader_word)) ||
         R_FAILED(readWord(fs_process, codeinfo, &codeinfo_word)) ||
+        R_FAILED(readWord(fs_process, gate, &gate_word)) ||
         R_FAILED(readWord(fs_process, externalkey, &externalkey_word)) ||
         R_FAILED(readWord(fs_process, bypass, &bypass_word)) ||
         R_FAILED(readWord(fs_process, keep, &keep_word))) {
@@ -1199,6 +1211,9 @@ bool fsPatchApply(Handle fs_process) {
     logLine("mounter: FS patch codeinfo @0x%llx: %08x (expected %08x)",
             (unsigned long long)codeinfo, (unsigned)codeinfo_word,
             (unsigned)FS_PATCH_CODEINFO_EXPECTED);
+    logLine("mounter: FS patch gate @0x%llx: %08x (expected %08x)",
+            (unsigned long long)gate, (unsigned)gate_word,
+            (unsigned)FS_PATCH_GATE_EXPECTED);
     logLine("mounter: FS patch externalkey @0x%llx: %08x (expected %08x)",
             (unsigned long long)externalkey, (unsigned)externalkey_word,
             (unsigned)FS_PATCH_EXTERNALKEY_EXPECTED);
@@ -1208,6 +1223,51 @@ bool fsPatchApply(Handle fs_process) {
     logLine("mounter: FS patch keep @0x%llx: %08x (expected %08x)",
             (unsigned long long)keep, (unsigned)keep_word,
             (unsigned)FS_PATCH_KEEP_EXPECTED);
+    const bool new_hdr1_branch = isBranchInText(hdr1_word, hdr1, base, size);
+    const bool new_hdr2_branch = isBranchInText(hdr2_word, hdr2, base, size);
+    const bool new_hc_branch = isBranchInText(hdrcrypto_word, hdrcrypto,
+                                              base, size) &&
+                               hdrcrypto_ret_word ==
+                                   FS_PATCH_HDRCRYPTO_RETURN_EXPECTED;
+    const bool new_reader_branch =
+        isBranchInText(reader_word, reader, base, size);
+    const bool new_codeinfo_branch =
+        isBranchInText(codeinfo_word, codeinfo, base, size);
+    const bool new_verify_stock =
+        verifyhdr_word == FS_PATCH_VERIFYHDR_EXPECTED;
+    const bool new_keep_patched = keep_word == FS_PATCH_KEEP_PATCHED;
+    const bool new_all_stock =
+        hdr1_word == FS_PATCH_HDR1_EXPECTED &&
+        hdr2_word == FS_PATCH_HDR2_EXPECTED &&
+        hdrcrypto_word == FS_PATCH_HDRCRYPTO_EXPECTED &&
+        hdrcrypto_ret_word == FS_PATCH_HDRCRYPTO_RETURN_EXPECTED &&
+        verifyhdr_word == FS_PATCH_VERIFYHDR_EXPECTED &&
+        reader_word == FS_PATCH_READER_EXPECTED &&
+        codeinfo_word == FS_PATCH_CODEINFO_EXPECTED &&
+        gate_word == FS_PATCH_GATE_EXPECTED &&
+        externalkey_word == FS_PATCH_EXTERNALKEY_EXPECTED &&
+        bypass_word == FS_PATCH_BYPASS_EXPECTED &&
+        keep_word == FS_PATCH_KEEP_EXPECTED;
+    const bool new_all_patched =
+        new_hdr1_branch && new_hdr2_branch && new_hc_branch &&
+        new_verify_stock && new_reader_branch && new_codeinfo_branch &&
+        gate_word == ARM_NOP && externalkey_word == ARM_NOP &&
+        bypass_word == ARM_NOP && new_keep_patched;
+    const bool legacy_state =
+        hdr1_word == ARM_NOP || hdr2_word == ARM_NOP ||
+        (hdrcrypto_word == FS_PATCH_HDRCRYPTO_BYPASS &&
+         hdrcrypto_ret_word == FS_PATCH_HDRCRYPTO_RET) ||
+        verifyhdr_word == FS_PATCH_VERIFYHDR_PATCHED;
+    if (legacy_state || (!new_all_stock && !new_all_patched)) {
+        logLine("mounter: FS patch state requires a reboot");
+        return false;
+    }
+    if (new_all_patched) {
+        logLine("mounter: FS already patched by an earlier run; keeping it");
+        fsPatchSyncIcache();
+        return true;
+    }
+
     /* Patches stay in FS memory until FS restarts, so a later mounter run
      * sees its own NOPs and branch. Keep what is already there and only add
      * the patches an older build did not apply. */
@@ -1371,260 +1431,178 @@ bool fsPatchApply(Handle fs_process) {
         return false;
     }
 
-    u64 caves[FS_PATCH_CODE_CAVES];
-    rc = findCaves(fs_process, base, size, codeinfo, caves,
-                   FS_PATCH_CODE_CAVES, NULL, 0u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: not enough zero code caves near codeinfo: 0x%x",
-                (unsigned)rc);
-        return false;
-    }
-    u8 cave_code[FS_PATCH_CODE_CAVES][FS_PATCH_CODE_CAVE_BYTES];
-    if (!fsPatchBuildCodeInfo(caves, codeinfo, cave_code)) {
-        logLine("mounter: codeinfo cave program build failed");
-        return false;
-    }
-    u32 branch = 0;
-    if (!fsPatchMakeBranch(ARM_BL, codeinfo, caves[0], &branch)) {
-        logLine("mounter: codeinfo branch out of range");
-        return false;
-    }
-    u64 reader_caves[FS_PATCH_READER_CAVES];
-    rc = findCaves(fs_process, base, size, reader, reader_caves,
-                   FS_PATCH_READER_CAVES, caves, FS_PATCH_CODE_CAVES);
-    if (R_FAILED(rc)) {
-        logLine("mounter: not enough zero code caves near reader: 0x%x",
-                (unsigned)rc);
-        return false;
-    }
+    u64 codeinfo_caves[FS_PATCH_CODE_CAVES] = {0};
+    u64 reader_caves[FS_PATCH_READER_CAVES] = {0};
+    u64 hc_caves[FS_PATCH_HDRCRYPTO_CAVES] = {0};
+    u64 hdr1_caves[FS_PATCH_HDRCHECK_CAVES] = {0};
+    u64 hdr2_caves[FS_PATCH_HDRCHECK_CAVES] = {0};
+    u8 codeinfo_code[FS_PATCH_CODE_CAVES][FS_PATCH_CODE_CAVE_BYTES];
     u8 reader_code[FS_PATCH_READER_CAVES][FS_PATCH_CODE_CAVE_BYTES];
-    if (!fsPatchBuildReader(reader_caves, reader, reader_code)) {
-        logLine("mounter: reader cave program build failed");
-        return false;
-    }
+    u8 hc_code[FS_PATCH_HDRCRYPTO_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    u8 hdr1_code[FS_PATCH_HDRCHECK_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    u8 hdr2_code[FS_PATCH_HDRCHECK_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    u64 avoid[64] = {0};
+    size_t avoid_count = 0;
+    u32 codeinfo_branch = 0;
     u32 reader_branch = 0;
-    if (!fsPatchMakeBranch(ARM_B, reader, reader_caves[0],
-                           &reader_branch)) {
-        logLine("mounter: reader branch out of range");
+    u32 hc_branch = 0;
+    u32 hdr1_branch = 0;
+    u32 hdr2_branch = 0;
+
+    rc = findCaves(fs_process, base, size, codeinfo, codeinfo_caves,
+                   FS_PATCH_CODE_CAVES, NULL, 0u);
+    if (R_FAILED(rc) ||
+        !fsPatchBuildCodeInfo(codeinfo_caves, codeinfo, codeinfo_code) ||
+        !fsPatchMakeBranch(ARM_BL, codeinfo, codeinfo_caves[0],
+                           &codeinfo_branch) ||
+        !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                       &avoid_count, codeinfo_caves,
+                       FS_PATCH_CODE_CAVES)) {
+        logLine("mounter: codeinfo cave build failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    rc = findCaves(fs_process, base, size, reader, reader_caves,
+                   FS_PATCH_READER_CAVES, avoid, avoid_count);
+    if (R_FAILED(rc) ||
+        !fsPatchBuildReader(reader_caves, reader, reader_code) ||
+        !fsPatchMakeBranch(ARM_B, reader, reader_caves[0], &reader_branch) ||
+        !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                       &avoid_count, reader_caves, FS_PATCH_READER_CAVES)) {
+        logLine("mounter: reader cave build failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    rc = findCaves(fs_process, base, size, hdrcrypto, hc_caves,
+                   FS_PATCH_HDRCRYPTO_CAVES, avoid, avoid_count);
+    if (R_FAILED(rc) ||
+        !fsPatchBuildHeaderCrypto(hc_caves, hdrcrypto, hc_code) ||
+        !fsPatchMakeBranch(ARM_B, hdrcrypto, hc_caves[0], &hc_branch) ||
+        !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                       &avoid_count, hc_caves, FS_PATCH_HDRCRYPTO_CAVES)) {
+        logLine("mounter: header-crypto cave build failed: 0x%x",
+                (unsigned)rc);
+        return false;
+    }
+    rc = findCaves(fs_process, base, size, hdr1, hdr1_caves,
+                   FS_PATCH_HDRCHECK_CAVES, avoid, avoid_count);
+    if (R_FAILED(rc) ||
+        !fsPatchBuildHeaderCheck(hdr1_caves, hdr1, FS_PATCH_HDR1_EXPECTED,
+                                 hdr1_code) ||
+        !fsPatchMakeBranch(ARM_B, hdr1, hdr1_caves[0], &hdr1_branch) ||
+        !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                       &avoid_count, hdr1_caves,
+                       FS_PATCH_HDRCHECK_CAVES)) {
+        logLine("mounter: hdr1 cave build failed: 0x%x", (unsigned)rc);
+        return false;
+    }
+    rc = findCaves(fs_process, base, size, hdr2, hdr2_caves,
+                   FS_PATCH_HDRCHECK_CAVES, avoid, avoid_count);
+    if (R_FAILED(rc) ||
+        !fsPatchBuildHeaderCheck(hdr2_caves, hdr2, FS_PATCH_HDR2_EXPECTED,
+                                 hdr2_code) ||
+        !fsPatchMakeBranch(ARM_B, hdr2, hdr2_caves[0], &hdr2_branch) ||
+        !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                       &avoid_count, hdr2_caves,
+                       FS_PATCH_HDRCHECK_CAVES)) {
+        logLine("mounter: hdr2 cave build failed: 0x%x", (unsigned)rc);
         return false;
     }
 
-    u8 zero16[16];
+    u8 zero16[FS_PATCH_CODE_CAVE_BYTES];
     memset(zero16, 0, sizeof(zero16));
-    bool cave_written[FS_PATCH_CODE_CAVES];
-    memset(cave_written, 0, sizeof(cave_written));
-    bool hdr1_written = false;
-    bool hdr2_written = false;
-    bool hdrcrypto_written = false;
-    bool hdrcrypto_ret_written = false;
-    bool verifyhdr_written = false;
-    bool reader_written = false;
-    bool codeinfo_written = false;
-    bool externalkey_written = false;
-    bool bypass_written = false;
-    bool keep_written = false;
-    const u32 hdr1_original = FS_PATCH_HDR1_EXPECTED;
-    const u32 hdr2_original = FS_PATCH_HDR2_EXPECTED;
-    const u32 hdrcrypto_original = FS_PATCH_HDRCRYPTO_EXPECTED;
-    const u32 hdrcrypto_ret_original =
-        FS_PATCH_HDRCRYPTO_RETURN_EXPECTED;
-    const u32 verifyhdr_original = FS_PATCH_VERIFYHDR_EXPECTED;
-    const u32 verifyhdr_replacement = FS_PATCH_VERIFYHDR_PATCHED;
-    const u32 reader_original = FS_PATCH_READER_EXPECTED;
-    const u32 codeinfo_original = FS_PATCH_CODEINFO_EXPECTED;
-    const u32 externalkey_original = FS_PATCH_EXTERNALKEY_EXPECTED;
-    const u32 bypass_original = FS_PATCH_BYPASS_EXPECTED;
-    const u32 keep_original = FS_PATCH_KEEP_EXPECTED;
-    const u32 hdr1_nop = ARM_NOP;
-    const u32 hdr2_nop = ARM_NOP;
-    const u32 hdrcrypto_replacement = FS_PATCH_HDRCRYPTO_BYPASS;
-    const u32 hdrcrypto_ret_replacement = FS_PATCH_HDRCRYPTO_RET;
-    const u32 externalkey_nop = ARM_NOP;
-    const u32 bypass_replacement = ARM_NOP;
-    const u32 keep_replacement = FS_PATCH_KEEP_PATCHED;
+    struct {
+        const char* what;
+        const u64* addrs;
+        const u8 (*code)[FS_PATCH_CODE_CAVE_BYTES];
+        size_t count;
+        size_t done;
+    } sets[] = {
+        {"code-info", codeinfo_caves, codeinfo_code,
+         FS_PATCH_CODE_CAVES, 0u},
+        {"reader", reader_caves, reader_code, FS_PATCH_READER_CAVES, 0u},
+        {"header-crypto", hc_caves, hc_code, FS_PATCH_HDRCRYPTO_CAVES, 0u},
+        {"hdr1", hdr1_caves, hdr1_code, FS_PATCH_HDRCHECK_CAVES, 0u},
+        {"hdr2", hdr2_caves, hdr2_code, FS_PATCH_HDRCHECK_CAVES, 0u},
+    };
+    bool word_written[9] = {0};
+    const u32 hdr1_orig = FS_PATCH_HDR1_EXPECTED;
+    const u32 hdr2_orig = FS_PATCH_HDR2_EXPECTED;
+    const u32 hc_orig = FS_PATCH_HDRCRYPTO_EXPECTED;
+    const u32 codeinfo_orig = FS_PATCH_CODEINFO_EXPECTED;
+    const u32 reader_orig = FS_PATCH_READER_EXPECTED;
+    const u32 gate_orig = FS_PATCH_GATE_EXPECTED;
+    const u32 ext_orig = FS_PATCH_EXTERNALKEY_EXPECTED;
+    const u32 bypass_orig = FS_PATCH_BYPASS_EXPECTED;
+    const u32 keep_orig = FS_PATCH_KEEP_EXPECTED;
+    const u32 nop = ARM_NOP;
+    const u32 keep_new = FS_PATCH_KEEP_PATCHED;
 
-    size_t caves_done = 0;
-    size_t reader_caves_done = 0;
-    for (; caves_done < FS_PATCH_CODE_CAVES; caves_done++) {
-        rc = fsWriteCode(fs_process, caves[caves_done], zero16,
-                         cave_code[caves_done], FS_PATCH_CODE_CAVE_BYTES);
-        if (R_FAILED(rc)) {
-            logLine("mounter: FS cave write %zu at 0x%llx failed: 0x%x",
-                    caves_done, (unsigned long long)caves[caves_done],
-                    (unsigned)rc);
-            goto rollback;
-        }
-        cave_written[caves_done] = true;
-    }
-    for (; reader_caves_done < FS_PATCH_READER_CAVES; reader_caves_done++) {
-        rc = fsWriteCode(fs_process, reader_caves[reader_caves_done], zero16,
-                         reader_code[reader_caves_done],
-                         FS_PATCH_CODE_CAVE_BYTES);
-        if (R_FAILED(rc)) {
-            logLine("mounter: FS reader cave write %zu at 0x%llx failed: "
-                    "0x%x", reader_caves_done,
-                    (unsigned long long)reader_caves[reader_caves_done],
-                    (unsigned)rc);
-            goto rollback;
+    for (size_t s = 0; s < sizeof(sets) / sizeof(sets[0]); s++) {
+        for (size_t i = 0; i < sets[s].count; i++) {
+            rc = fsWriteCode(fs_process, sets[s].addrs[i], zero16,
+                             sets[s].code[i], FS_PATCH_CODE_CAVE_BYTES);
+            if (R_FAILED(rc)) {
+                logLine("mounter: %s cave write %zu failed: 0x%x",
+                        sets[s].what, i, (unsigned)rc);
+                goto rollback_new;
+            }
+            sets[s].done++;
         }
     }
-    rc = fsWriteCode(fs_process, hdr1, &hdr1_original, &hdr1_nop, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS hdr1 patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
+    struct {
+        const char* what;
+        u64 address;
+        const u32* original;
+        const u32* replacement;
+    } words[] = {
+        {"hdr1", hdr1, &hdr1_orig, &hdr1_branch},
+        {"hdr2", hdr2, &hdr2_orig, &hdr2_branch},
+        {"header-crypto", hdrcrypto, &hc_orig, &hc_branch},
+        {"code-info", codeinfo, &codeinfo_orig, &codeinfo_branch},
+        {"reader", reader, &reader_orig, &reader_branch},
+        {"SD gate", gate, &gate_orig, &nop},
+        {"external-key gate", externalkey, &ext_orig, &nop},
+        {"ticket-save mount", bypass, &bypass_orig, &nop},
+        {"ticket-save release", keep, &keep_orig, &keep_new},
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        rc = fsWriteCode(fs_process, words[i].address, words[i].original,
+                         words[i].replacement, 4u);
+        if (R_FAILED(rc)) {
+            logLine("mounter: %s patch failed: 0x%x", words[i].what,
+                    (unsigned)rc);
+            goto rollback_new;
+        }
+        word_written[i] = true;
     }
-    hdr1_written = true;
-    rc = fsWriteCode(fs_process, hdr2, &hdr2_original, &hdr2_nop, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS hdr2 patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    hdr2_written = true;
-    rc = fsWriteCode(fs_process, verifyhdr, &verifyhdr_original,
-                     &verifyhdr_replacement, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS header-verify patch failed: 0x%x",
-                (unsigned)rc);
-        goto rollback;
-    }
-    verifyhdr_written = true;
-    rc = fsWriteCode(fs_process, codeinfo, &codeinfo_original, &branch, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS codeinfo patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    codeinfo_written = true;
-    rc = fsWriteCode(fs_process, externalkey, &externalkey_original,
-                     &externalkey_nop, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS externalkey patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    externalkey_written = true;
-    rc = fsWriteCode(fs_process, bypass, &bypass_original,
-                     &bypass_replacement, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS mount bypass patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    bypass_written = true;
-    rc = fsWriteCode(fs_process, keep, &keep_original, &keep_replacement,
-                     4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS keep-entry patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    keep_written = true;
-    rc = fsWriteCode(fs_process, hdrcrypto, &hdrcrypto_original,
-                     &hdrcrypto_replacement, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS header-crypto bypass failed: 0x%x",
-                (unsigned)rc);
-        goto rollback;
-    }
-    hdrcrypto_written = true;
-    rc = fsWriteCode(fs_process, hdrcrypto_ret, &hdrcrypto_ret_original,
-                     &hdrcrypto_ret_replacement, 4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS header-crypto bypass failed: 0x%x",
-                (unsigned)rc);
-        goto rollback;
-    }
-    hdrcrypto_ret_written = true;
-    rc = fsWriteCode(fs_process, reader, &reader_original, &reader_branch,
-                     4u);
-    if (R_FAILED(rc)) {
-        logLine("mounter: FS reader patch failed: 0x%x", (unsigned)rc);
-        goto rollback;
-    }
-    reader_written = true;
-    d802DiagRestore(fs_process, base);
-    if (0) d802DiagApply(fs_process, base);
-    keyLeakDiagRestore(fs_process, base);
-    ctxLeakDiagRestore(fs_process, base);
-    x9LeakDiagRestore(fs_process, base);
-    if (0) x9LeakDiagApply(fs_process, base);
-    forceMatchDiagRestore(fs_process, base);
-    if (0) forceMatchDiagApply(fs_process, base);
-    cmpLenDiagRestore(fs_process, base);
-    if (0) cmpLenDiagApply(fs_process, base);
-    keyShiftDiagRestore(fs_process, base);
-    if (0) keyShiftDiagApply(fs_process, base);
-    hashDiagRestore(fs_process, base);
-    if (HASH_DIAG_ENABLE) hashDiagApply(fs_process, base);
-#ifdef KEY_LEAK_SP_OFFSET
-    keyLeakDiagApply(fs_process, base);
-#endif
 
-    logLine("mounter: FS patches applied (caves=%u, first=0x%llx, "
-            "codeinfo branch=%08x, reader=0x%llx, externalkey=0x%llx, "
-            "bypass=0x%llx, keep=0x%llx, hdrcrypto=0x%llx)",
-            (unsigned)FS_PATCH_CODE_CAVES,
-            (unsigned long long)caves[0], (unsigned)branch,
-            (unsigned long long)reader, (unsigned long long)externalkey,
-            (unsigned long long)bypass, (unsigned long long)keep,
-            (unsigned long long)hdrcrypto);
+    logLine("mounter: FS patches applied (codeinfo=0x%llx reader=0x%llx "
+            "hdrcrypto=0x%llx hdr1=0x%llx hdr2=0x%llx)",
+            (unsigned long long)codeinfo_caves[0],
+            (unsigned long long)reader_caves[0],
+            (unsigned long long)hc_caves[0],
+            (unsigned long long)hdr1_caves[0],
+            (unsigned long long)hdr2_caves[0]);
     fsPatchSyncIcache();
     return true;
 
-rollback:
-    if (reader_written) {
-        restoreWord(fs_process, reader, &reader_branch, &reader_original);
-    }
-    if (hdrcrypto_ret_written) {
-        restoreWord(fs_process, hdrcrypto_ret, &hdrcrypto_ret_replacement,
-                    &hdrcrypto_ret_original);
-    }
-    if (hdrcrypto_written) {
-        restoreWord(fs_process, hdrcrypto, &hdrcrypto_replacement,
-                    &hdrcrypto_original);
-    }
-    for (size_t i = reader_caves_done; i > 0u; i--) {
-        const Result restoreRc =
-            fsWriteCode(fs_process, reader_caves[i - 1u],
-                        reader_code[i - 1u], zero16,
-                        FS_PATCH_CODE_CAVE_BYTES);
-        if (R_FAILED(restoreRc)) {
-            logLine("mounter: FS reader cave restore at 0x%llx failed: "
-                    "0x%x",
-                    (unsigned long long)reader_caves[i - 1u],
-                    (unsigned)restoreRc);
+rollback_new:
+    for (size_t i = sizeof(words) / sizeof(words[0]); i > 0u; i--) {
+        if (word_written[i - 1u]) {
+            restoreWord(fs_process, words[i - 1u].address,
+                        words[i - 1u].replacement,
+                        words[i - 1u].original);
         }
     }
-    if (keep_written) {
-        restoreWord(fs_process, keep, &keep_replacement, &keep_original);
-    }
-    if (bypass_written) {
-        restoreWord(fs_process, bypass, &bypass_replacement, &bypass_original);
-    }
-    if (externalkey_written) {
-        restoreWord(fs_process, externalkey, &externalkey_nop,
-                    &externalkey_original);
-    }
-    if (codeinfo_written) {
-        restoreWord(fs_process, codeinfo, &branch, &codeinfo_original);
-    }
-    if (verifyhdr_written) {
-        restoreWord(fs_process, verifyhdr, &verifyhdr_replacement,
-                    &verifyhdr_original);
-    }
-    if (hdr2_written) {
-        restoreWord(fs_process, hdr2, &hdr2_nop, &hdr2_original);
-    }
-    if (hdr1_written) {
-        restoreWord(fs_process, hdr1, &hdr1_nop, &hdr1_original);
-    }
-    for (size_t i = caves_done; i > 0u; i--) {
-        if (!cave_written[i - 1u]) {
-            continue;
-        }
-        const Result restoreRc =
-            fsWriteCode(fs_process, caves[i - 1u], cave_code[i - 1u], zero16,
-                        FS_PATCH_CODE_CAVE_BYTES);
-        if (R_FAILED(restoreRc)) {
-            logLine("mounter: FS cave restore at 0x%llx failed: 0x%x",
-                    (unsigned long long)caves[i - 1u],
-                    (unsigned)restoreRc);
+    for (size_t s = sizeof(sets) / sizeof(sets[0]); s > 0u; s--) {
+        for (size_t i = sets[s - 1u].done; i > 0u; i--) {
+            const Result restore_rc = fsWriteCode(
+                fs_process, sets[s - 1u].addrs[i - 1u],
+                sets[s - 1u].code[i - 1u], zero16,
+                FS_PATCH_CODE_CAVE_BYTES);
+            if (R_FAILED(restore_rc)) {
+                logLine("mounter: %s cave restore failed: 0x%x",
+                        sets[s - 1u].what, (unsigned)restore_rc);
+            }
         }
     }
     return false;

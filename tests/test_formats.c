@@ -941,6 +941,29 @@ static void testFsPatchCode(void) {
     }
     assert((uint64_t)(site + (int64_t)(int32_t)raw * 4) == caves[0]);
     assert(!fsPatchMakeBranch(0x94000000u, 0, 0x10000000ull, &branch));
+
+    uint64_t hc_caves[FS_PATCH_HDRCRYPTO_CAVES];
+    uint8_t hc_program[FS_PATCH_HDRCRYPTO_CAVES]
+                      [FS_PATCH_CODE_CAVE_BYTES];
+    for (size_t i = 0; i < FS_PATCH_HDRCRYPTO_CAVES; i++) {
+        hc_caves[i] = 0x100000ull + (uint64_t)i * 0x2000u;
+    }
+    assert(fsPatchBuildHeaderCrypto(hc_caves, 0x180000ull, hc_program));
+    assert(readLe32At(hc_program[0]) == 0xf9400069u);
+
+    uint64_t hdr1_caves[FS_PATCH_HDRCHECK_CAVES];
+    uint8_t hdr1_program[FS_PATCH_HDRCHECK_CAVES]
+                        [FS_PATCH_CODE_CAVE_BYTES];
+    for (size_t i = 0; i < FS_PATCH_HDRCHECK_CAVES; i++) {
+        hdr1_caves[i] = 0x100000ull + (uint64_t)i * 0x2000u;
+    }
+    assert(fsPatchBuildHeaderCheck(hdr1_caves, 0x180000ull, 0x360002a0u,
+                                   hdr1_program));
+    assert(readLe32At(hdr1_program[0]) == 0xf94123e9u);
+    assert(!fsPatchBuildHeaderCheck(hdr1_caves, 0x180000ull, 0x54000181u,
+                                    hdr1_program));
+    assert(fsPatchBuildHeaderCheck(hdr1_caves, 0x180000ull, 0x360034fau,
+                                   hdr1_program));
     printf("[PASS] fs patch code\n");
 }
 

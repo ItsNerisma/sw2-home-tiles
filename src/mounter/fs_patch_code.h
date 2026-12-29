@@ -6,6 +6,8 @@
 
 #define FS_PATCH_CODE_CAVES 11u
 #define FS_PATCH_READER_CAVES 13u
+#define FS_PATCH_HDRCRYPTO_CAVES 8u
+#define FS_PATCH_HDRCHECK_CAVES 5u
 #define FS_PATCH_CODE_CAVE_BYTES 16u
 
 /* Builds the cave program that replaces FUN_001e8950's code-info zeroing.
@@ -17,12 +19,35 @@ bool fsPatchBuildCodeInfo(const uint64_t caves[FS_PATCH_CODE_CAVES],
                                     [FS_PATCH_CODE_CAVE_BYTES]);
 
 /* Builds SeedSwap's "NCA reader" wrapper around FUN_0002de60 (13 caves). On
- * a mode-1 failure it retries with mode 0, whose sign1/sign2 branches are
- * disabled by the hdr1/hdr2 patches, then marks the object's byte 3. */
+ * a mode-1 failure it retries with mode 0 and marks the object's byte 3.
+ * This fallback applies to every NCA, not only Home Tiles. */
 bool fsPatchBuildReader(const uint64_t caves[FS_PATCH_READER_CAVES],
                         uint64_t site,
                         uint8_t out[FS_PATCH_READER_CAVES]
                                   [FS_PATCH_CODE_CAVE_BYTES]);
+
+/* Builds the conditional header-crypto pass-through for FUN_00035aa0 at
+ * `site` (its second instruction). Home Tiles blocks skip XTS: the marked
+ * Home Tiles storage carries a magic tweak base set by fsPatchBuildHeaderCheck,
+ * and its header blocks are recognized by the IWasHere mark or title ID. All
+ * other blocks keep the stock XTS transform. */
+bool fsPatchBuildHeaderCrypto(const uint64_t caves[FS_PATCH_HDRCRYPTO_CAVES],
+                              uint64_t site,
+                              uint8_t out[FS_PATCH_HDRCRYPTO_CAVES]
+                                        [FS_PATCH_CODE_CAVE_BYTES]);
+
+/* Checks the NCA title ID at the stock TBZ/TBNZ site. Home Tiles skip the
+ * rejection branch and stamp the magic tweak base into the storage wrapper
+ * (x24) so later reads of that NCA also bypass XTS; every other title replays
+ * the original branch. */
+bool fsPatchBuildHeaderCheck(const uint64_t caves[FS_PATCH_HDRCHECK_CAVES],
+                             uint64_t site, uint32_t stock_branch,
+                             uint8_t out[FS_PATCH_HDRCHECK_CAVES]
+                                       [FS_PATCH_CODE_CAVE_BYTES]);
+
+/* Decodes a direct B/BL at `site`. */
+bool fsPatchDecodeBranchTarget(uint32_t branch, uint64_t site,
+                               uint64_t* target);
 
 /* Encodes a B/BL with a 26-bit immediate when from/to are 4-byte aligned and
  * within +-128 MiB. */

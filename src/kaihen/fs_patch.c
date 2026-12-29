@@ -11,6 +11,16 @@
 #include <string.h>
 #include <switch/kernel/virtmem.h>
 
+/* The mode-0 NCA3 reader FUN_002dfe0 decrypts the NCA storage through an
+ * XTS wrapper keyed with the console header key, then checks the two
+ * signature results. Stock titles keep that XTS decryption and those checks;
+ * only Home Tiles NCAs, whose contents are plaintext and unsigned, bypass
+ * them. FUN_00035aa0 is the XTS transform (vtable 0x2ac198) called by
+ * FUN_00008ac0. It is replaced by a B to a cave at its second instruction:
+ * Home Tiles blocks return 0 without transforming (header blocks match the
+ * IWasHere mark or title ID, later reads match the magic tweak base stamped
+ * by the hdr1/hdr2 cave); every other block replays `sub sp, sp, #0xa0` and
+ * the stock XTS function. */
 #define FS_PATCH_HDR1_OFFSET 0x2edd8u
 #define FS_PATCH_HDR2_OFFSET 0x2f2e0u
 #define FS_PATCH_HDRCRYPTO_OFFSET 0x35aa4u
@@ -265,7 +275,7 @@ static bool isBranchInText(u32 word, u64 site, u64 base, u64 size) {
 }
 
 static bool isCaveTerminator(u32 word) {
-    return word == 0xd65f03c0u || word == 0xd65f0fffu ||
+    return word == 0u || word == 0xd65f03c0u || word == 0xd65f0fffu ||
            word == 0xd65f0bffu || (word & 0xfc000000u) == ARM_B ||
            (word & 0xfffffc1fu) == 0xd61f0000u;
 }
@@ -457,6 +467,74 @@ static ApplyOutcome siteFailure(const char* what, u64 address,
     return APPLY_RETRY;
 }
 
+/* SeedSwap's NCA reader fallback belongs to every NCA, not only to Home
+ * Tiles: stock and Switch 1 titles rely on mode 1 -> mode 0 too. Keep the
+ * wrapper's original semantics and only validate its cave before keeping an
+ * already-patched FS. */
+static bool verifyReaderCave(u64 base, u64 size, u64 site, u32 word) {
+    if ((word & 0xfc000000u) != ARM_B || size < FS_PATCH_PAGE_BYTES ||
+        base > UINT64_MAX - size) {
+        return false;
+    }
+    u64 first = 0;
+    if (!fsPatchDecodeBranchTarget(word, site, &first)) {
+        return false;
+    }
+    const u64 main_end = base + size - FS_PATCH_PAGE_BYTES;
+    u64 caves[FS_PATCH_READER_CAVES];
+    caves[0] = first;
+    for (size_t i = 0; i < FS_PATCH_READER_CAVES; i++) {
+        if (caves[i] < base || caves[i] >= main_end ||
+            main_end - caves[i] < FS_PATCH_CODE_CAVE_BYTES ||
+            (caves[i] & 15u) != 0u) {
+            return false;
+        }
+        if (i + 1u == FS_PATCH_READER_CAVES) {
+            continue;
+        }
+        u8 block[FS_PATCH_CODE_CAVE_BYTES];
+        if (R_FAILED(readCode(caves[i], block, sizeof(block)))) {
+            return false;
+        }
+        const u32 link = getLe32(block + FS_PATCH_CODE_CAVE_BYTES - 4u);
+        if ((link & 0xfc000000u) != ARM_B) {
+            return false;
+        }
+        u64 next = 0;
+        if (!fsPatchDecodeBranchTarget(
+                link, caves[i] + FS_PATCH_CODE_CAVE_BYTES - 4u, &next) ||
+            next < base || next >= main_end ||
+            main_end - next < FS_PATCH_CODE_CAVE_BYTES ||
+            (next & 15u) != 0u) {
+            return false;
+        }
+        caves[i + 1u] = next;
+    }
+    u8 expected[FS_PATCH_READER_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+    if (!fsPatchBuildReader(caves, site, expected)) {
+        return false;
+    }
+    for (size_t i = 0; i < FS_PATCH_READER_CAVES; i++) {
+        u8 actual[FS_PATCH_CODE_CAVE_BYTES];
+        if (R_FAILED(readCode(caves[i], actual, sizeof(actual))) ||
+            memcmp(actual, expected[i], sizeof(actual)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool addAvoidCaves(u64* avoid, size_t capacity, size_t* count,
+                          const u64* caves, size_t cave_count) {
+    if (!avoid || !count || !caves || *count > capacity ||
+        cave_count > capacity - *count) {
+        return false;
+    }
+    memcpy(avoid + *count, caves, cave_count * sizeof(*caves));
+    *count += cave_count;
+    return true;
+}
+
 static ApplyOutcome applyAll(void) {
     u64 base = 0;
     u64 size = 0;
@@ -525,254 +603,217 @@ static ApplyOutcome applyAll(void) {
             (unsigned)bypass_word, (unsigned)keep_word);
 
     const bool hdr1_stock = hdr1_word == FS_PATCH_HDR1_STOCK;
-    const bool hdr1_patched = hdr1_word == ARM_NOP;
     const bool hdr2_stock = hdr2_word == FS_PATCH_HDR2_STOCK;
-    const bool hdr2_patched = hdr2_word == ARM_NOP;
     const bool hc_stock = hc_word == FS_PATCH_HDRCRYPTO_STOCK &&
                           hc_ret_word == FS_PATCH_HDRCRYPTO_RETURN_STOCK;
-    const bool hc_patched = hc_word == FS_PATCH_HDRCRYPTO_BYPASS &&
-                            hc_ret_word == FS_PATCH_HDRCRYPTO_RET;
     const bool verify_stock = verify_word == FS_PATCH_VERIFYHDR_STOCK;
-    const bool verify_patched = verify_word == FS_PATCH_VERIFYHDR_BYPASS;
     const bool reader_stock = reader_word == FS_PATCH_READER_STOCK;
-    const bool reader_patched =
-        isBranchInText(reader_word, reader, base, size);
     const bool codeinfo_stock = codeinfo_word == FS_PATCH_CODEINFO_STOCK;
+    const bool gate_stock = gate_word == FS_PATCH_GATE_STOCK;
+    const bool ext_stock = externalkey_word == FS_PATCH_EXTERNALKEY_STOCK;
+    const bool bypass_stock = bypass_word == FS_PATCH_BYPASS_STOCK;
+    const bool keep_stock = keep_word == FS_PATCH_KEEP_STOCK;
+
+    const bool hdr1_patched = isBranchInText(hdr1_word, hdr1, base, size);
+    const bool hdr2_patched = isBranchInText(hdr2_word, hdr2, base, size);
+    const bool hc_patched = isBranchInText(hc_word, hdrcrypto, base, size) &&
+                            hc_ret_word == FS_PATCH_HDRCRYPTO_RETURN_STOCK;
     const bool codeinfo_patched =
         isBranchInText(codeinfo_word, codeinfo, base, size);
-    const bool gate_stock = gate_word == FS_PATCH_GATE_STOCK;
+    const bool reader_branch =
+        isBranchInText(reader_word, reader, base, size);
     const bool gate_patched = gate_word == ARM_NOP;
-    const bool ext_stock = externalkey_word == FS_PATCH_EXTERNALKEY_STOCK;
     const bool ext_patched = externalkey_word == ARM_NOP;
-    const bool bypass_stock = bypass_word == FS_PATCH_BYPASS_STOCK;
     const bool bypass_patched = bypass_word == ARM_NOP;
-    const bool keep_stock = keep_word == FS_PATCH_KEEP_STOCK;
     const bool keep_patched = keep_word == FS_PATCH_KEEP_PATCHED;
 
-    if ((!hdr1_stock && !hdr1_patched) ||
-        (!hdr2_stock && !hdr2_patched) ||
-        (!hc_stock && !hc_patched) ||
-        (!verify_stock && !verify_patched) ||
-        (!reader_stock && !reader_patched) ||
-        (!codeinfo_stock && !codeinfo_patched) ||
-        (!gate_stock && !gate_patched) ||
-        (!ext_stock && !ext_patched) ||
-        (!bypass_stock && !bypass_patched) ||
-        (!keep_stock && !keep_patched)) {
-        logLine("fs: FS code does not match firmware 23.0.1; refusing to "
-                "patch");
-        failPermanent("FS code does not match firmware 23.0.1");
+    const bool legacy_nop_hdr = hdr1_word == ARM_NOP || hdr2_word == ARM_NOP;
+    const bool legacy_hc = hc_word == FS_PATCH_HDRCRYPTO_BYPASS &&
+                           hc_ret_word == FS_PATCH_HDRCRYPTO_RET;
+    const bool legacy_verify = verify_word == FS_PATCH_VERIFYHDR_BYPASS;
+    if (legacy_nop_hdr || legacy_hc || legacy_verify) {
+        failPermanent("reboot required to replace legacy FS patches");
         return APPLY_FATAL;
     }
 
-    if (hdr1_patched && hdr2_patched && hc_patched && verify_patched &&
-        reader_patched && codeinfo_patched && gate_patched && ext_patched &&
-        bypass_patched && keep_patched) {
+    const bool all_stock = hdr1_stock && hdr2_stock && hc_stock &&
+                           verify_stock && reader_stock && codeinfo_stock &&
+                           gate_stock && ext_stock && bypass_stock && keep_stock;
+    if (all_stock) {
+        static const u64 zero16[4] = {0, 0, 0, 0};
+        u64 codeinfo_caves[FS_PATCH_CODE_CAVES] = {0};
+        u64 reader_caves[FS_PATCH_READER_CAVES] = {0};
+        u64 hc_caves[FS_PATCH_HDRCRYPTO_CAVES] = {0};
+        u64 hdr1_caves[FS_PATCH_HDRCHECK_CAVES] = {0};
+        u64 hdr2_caves[FS_PATCH_HDRCHECK_CAVES] = {0};
+        u64 avoid[64] = {0};
+        size_t avoid_count = 0;
+        u8 codeinfo_code[FS_PATCH_CODE_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+        u8 reader_code[FS_PATCH_READER_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+        u8 hc_code[FS_PATCH_HDRCRYPTO_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+        u8 hdr1_code[FS_PATCH_HDRCHECK_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+        u8 hdr2_code[FS_PATCH_HDRCHECK_CAVES][FS_PATCH_CODE_CAVE_BYTES];
+        u32 codeinfo_branch = 0, reader_branch_word = 0, hc_branch = 0;
+        u32 hdr1_branch = 0, hdr2_branch = 0;
+
+        rc = findCaves(base, size, codeinfo, codeinfo_caves,
+                       FS_PATCH_CODE_CAVES, NULL, 0u);
+        if (R_FAILED(rc) ||
+            !fsPatchBuildCodeInfo(codeinfo_caves, codeinfo, codeinfo_code) ||
+            !fsPatchMakeBranch(ARM_BL, codeinfo, codeinfo_caves[0],
+                               &codeinfo_branch) ||
+            !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                           &avoid_count, codeinfo_caves,
+                           FS_PATCH_CODE_CAVES)) {
+            logLine("fs: code-info cave build failed: 0x%x", (unsigned)rc);
+            failPermanent("code-info cave program build failed");
+            return APPLY_FATAL;
+        }
+        rc = findCaves(base, size, reader, reader_caves,
+                       FS_PATCH_READER_CAVES, avoid, avoid_count);
+        if (R_FAILED(rc) ||
+            !fsPatchBuildReader(reader_caves, reader, reader_code) ||
+            !fsPatchMakeBranch(ARM_B, reader, reader_caves[0],
+                               &reader_branch_word) ||
+            !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                           &avoid_count, reader_caves,
+                           FS_PATCH_READER_CAVES)) {
+            logLine("fs: reader cave build failed: 0x%x", (unsigned)rc);
+            failPermanent("reader cave program build failed");
+            return APPLY_FATAL;
+        }
+        rc = findCaves(base, size, hdrcrypto, hc_caves,
+                       FS_PATCH_HDRCRYPTO_CAVES, avoid, avoid_count);
+        if (R_FAILED(rc) ||
+            !fsPatchBuildHeaderCrypto(hc_caves, hdrcrypto, hc_code) ||
+            !fsPatchMakeBranch(ARM_B, hdrcrypto, hc_caves[0], &hc_branch) ||
+            !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                           &avoid_count, hc_caves,
+                           FS_PATCH_HDRCRYPTO_CAVES)) {
+            logLine("fs: header-crypto cave build failed: 0x%x", (unsigned)rc);
+            failPermanent("header-crypto cave program build failed");
+            return APPLY_FATAL;
+        }
+        rc = findCaves(base, size, hdr1, hdr1_caves,
+                       FS_PATCH_HDRCHECK_CAVES, avoid, avoid_count);
+        if (R_FAILED(rc) ||
+            !fsPatchBuildHeaderCheck(hdr1_caves, hdr1,
+                                     FS_PATCH_HDR1_STOCK, hdr1_code) ||
+            !fsPatchMakeBranch(ARM_B, hdr1, hdr1_caves[0], &hdr1_branch) ||
+            !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                           &avoid_count, hdr1_caves,
+                           FS_PATCH_HDRCHECK_CAVES)) {
+            logLine("fs: hdr1 cave build failed: 0x%x", (unsigned)rc);
+            failPermanent("hdr1 cave program build failed");
+            return APPLY_FATAL;
+        }
+        rc = findCaves(base, size, hdr2, hdr2_caves,
+                       FS_PATCH_HDRCHECK_CAVES, avoid, avoid_count);
+        if (R_FAILED(rc) ||
+            !fsPatchBuildHeaderCheck(hdr2_caves, hdr2,
+                                     FS_PATCH_HDR2_STOCK, hdr2_code) ||
+            !fsPatchMakeBranch(ARM_B, hdr2, hdr2_caves[0], &hdr2_branch) ||
+            !addAvoidCaves(avoid, sizeof(avoid) / sizeof(avoid[0]),
+                           &avoid_count, hdr2_caves,
+                           FS_PATCH_HDRCHECK_CAVES)) {
+            logLine("fs: hdr2 cave build failed: 0x%x", (unsigned)rc);
+            failPermanent("hdr2 cave program build failed");
+            return APPLY_FATAL;
+        }
+
+        AppliedPatch applied[FS_PATCH_MAX_APPLIED];
+        size_t applied_count = 0;
+        const u8* zero = (const u8*)zero16;
+        struct {
+            const char* what;
+            const u64* caves;
+            const u8 (*code)[FS_PATCH_CODE_CAVE_BYTES];
+            size_t count;
+        } sets[] = {
+            {"code-info cave", codeinfo_caves, codeinfo_code,
+             FS_PATCH_CODE_CAVES},
+            {"reader cave", reader_caves, reader_code,
+             FS_PATCH_READER_CAVES},
+            {"header-crypto cave", hc_caves, hc_code,
+             FS_PATCH_HDRCRYPTO_CAVES},
+            {"hdr1 cave", hdr1_caves, hdr1_code,
+             FS_PATCH_HDRCHECK_CAVES},
+            {"hdr2 cave", hdr2_caves, hdr2_code,
+             FS_PATCH_HDRCHECK_CAVES},
+        };
+        for (size_t s = 0; s < sizeof(sets) / sizeof(sets[0]); s++) {
+            for (size_t i = 0; i < sets[s].count; i++) {
+                Result erc = 0;
+                const SiteOutcome out = installOne(
+                    sets[s].caves[i], zero, sets[s].code[i],
+                    FS_PATCH_CODE_CAVE_BYTES, applied, &applied_count, &erc);
+                if (out != SITE_OK) {
+                    return siteFailure(sets[s].what, sets[s].caves[i], out,
+                                       erc, applied, applied_count);
+                }
+            }
+        }
+
+        struct {
+            const char* what;
+            u64 address;
+            u32 original;
+            u32 replacement;
+        } words[] = {
+            {"hdr1", hdr1, FS_PATCH_HDR1_STOCK, hdr1_branch},
+            {"hdr2", hdr2, FS_PATCH_HDR2_STOCK, hdr2_branch},
+            {"header-crypto", hdrcrypto, FS_PATCH_HDRCRYPTO_STOCK,
+             hc_branch},
+            {"code-info", codeinfo, FS_PATCH_CODEINFO_STOCK,
+             codeinfo_branch},
+            {"reader", reader, FS_PATCH_READER_STOCK, reader_branch_word},
+            {"SD gate", gate, FS_PATCH_GATE_STOCK, ARM_NOP},
+            {"external-key gate", externalkey, FS_PATCH_EXTERNALKEY_STOCK,
+             ARM_NOP},
+            {"ticket-save mount", bypass, FS_PATCH_BYPASS_STOCK, ARM_NOP},
+            {"ticket-save release", keep, FS_PATCH_KEEP_STOCK,
+             FS_PATCH_KEEP_PATCHED},
+        };
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+            Result erc = 0;
+            const SiteOutcome out = installOne(
+                words[i].address, &words[i].original, &words[i].replacement,
+                4u, applied, &applied_count, &erc);
+            if (out != SITE_OK) {
+                return siteFailure(words[i].what, words[i].address, out, erc,
+                                   applied, applied_count);
+            }
+        }
+        g_state.text_base = base;
+        g_state.text_size = size;
+        logLine("fs: patches applied (codeinfo=0x%llx reader=0x%llx "
+                "hdrcrypto=0x%llx hdr1=0x%llx hdr2=0x%llx)",
+                (unsigned long long)codeinfo_caves[0],
+                (unsigned long long)reader_caves[0],
+                (unsigned long long)hc_caves[0],
+                (unsigned long long)hdr1_caves[0],
+                (unsigned long long)hdr2_caves[0]);
+        return APPLY_OK;
+    }
+
+    const bool reader_patched =
+        reader_branch &&
+        verifyReaderCave(base, size, reader, reader_word);
+    const bool all_patched = hdr1_patched && hdr2_patched && hc_patched &&
+                             verify_stock && reader_patched &&
+                             codeinfo_patched && gate_patched &&
+                             ext_patched && bypass_patched && keep_patched;
+    if (all_patched) {
         g_state.text_base = base;
         g_state.text_size = size;
         logLine("fs: already patched by an earlier run; keeping it");
         return APPLY_OK;
     }
 
-    u64 codeinfo_caves[FS_PATCH_CODE_CAVES] = {0};
-    u64 reader_caves[FS_PATCH_READER_CAVES] = {0};
-    u8 codeinfo_code[FS_PATCH_CODE_CAVES][FS_PATCH_CODE_CAVE_BYTES];
-    u8 reader_code[FS_PATCH_READER_CAVES][FS_PATCH_CODE_CAVE_BYTES];
-    u32 codeinfo_branch = 0;
-    u32 reader_branch = 0;
-    if (codeinfo_stock) {
-        rc = findCaves(base, size, codeinfo, codeinfo_caves,
-                       FS_PATCH_CODE_CAVES, NULL, 0u);
-        if (R_FAILED(rc)) {
-            logLine("fs: not enough code caves near code-info: 0x%x",
-                    (unsigned)rc);
-            failPermanent("not enough zero code caves near code-info");
-            return APPLY_FATAL;
-        }
-        if (!fsPatchBuildCodeInfo(codeinfo_caves, codeinfo, codeinfo_code) ||
-            !fsPatchMakeBranch(ARM_BL, codeinfo, codeinfo_caves[0],
-                               &codeinfo_branch)) {
-            failPermanent("code-info cave program build failed");
-            return APPLY_FATAL;
-        }
-    }
-    if (reader_stock) {
-        rc = findCaves(base, size, reader, reader_caves,
-                       FS_PATCH_READER_CAVES,
-                       codeinfo_stock ? codeinfo_caves : NULL,
-                       codeinfo_stock ? FS_PATCH_CODE_CAVES : 0u);
-        if (R_FAILED(rc)) {
-            logLine("fs: not enough code caves near reader: 0x%x",
-                    (unsigned)rc);
-            failPermanent("not enough zero code caves near reader");
-            return APPLY_FATAL;
-        }
-        if (!fsPatchBuildReader(reader_caves, reader, reader_code) ||
-            !fsPatchMakeBranch(ARM_B, reader, reader_caves[0],
-                               &reader_branch)) {
-            failPermanent("reader cave program build failed");
-            return APPLY_FATAL;
-        }
-    }
-
-    AppliedPatch applied[FS_PATCH_MAX_APPLIED];
-    size_t applied_count = 0;
-    const u8 zero16[16] = {0};
-    const u32 nop = ARM_NOP;
-    const u32 hdr1_orig = FS_PATCH_HDR1_STOCK;
-    const u32 hdr2_orig = FS_PATCH_HDR2_STOCK;
-    const u32 hc_orig = FS_PATCH_HDRCRYPTO_STOCK;
-    const u32 hc_ret_orig = FS_PATCH_HDRCRYPTO_RETURN_STOCK;
-    const u32 verify_orig = FS_PATCH_VERIFYHDR_STOCK;
-    const u32 verify_new = FS_PATCH_VERIFYHDR_BYPASS;
-    const u32 hc_new = FS_PATCH_HDRCRYPTO_BYPASS;
-    const u32 hc_ret_new = FS_PATCH_HDRCRYPTO_RET;
-    const u32 reader_orig = FS_PATCH_READER_STOCK;
-    const u32 codeinfo_orig = FS_PATCH_CODEINFO_STOCK;
-    const u32 gate_orig = FS_PATCH_GATE_STOCK;
-    const u32 ext_orig = FS_PATCH_EXTERNALKEY_STOCK;
-    const u32 bypass_orig = FS_PATCH_BYPASS_STOCK;
-    const u32 keep_orig = FS_PATCH_KEEP_STOCK;
-    const u32 keep_new = FS_PATCH_KEEP_PATCHED;
-
-    if (codeinfo_stock) {
-        for (size_t i = 0; i < FS_PATCH_CODE_CAVES; i++) {
-            Result erc = 0;
-            const SiteOutcome out = installOne(
-                codeinfo_caves[i], zero16, codeinfo_code[i],
-                FS_PATCH_CODE_CAVE_BYTES, applied, &applied_count, &erc);
-            if (out != SITE_OK) {
-                return siteFailure("code-info cave", codeinfo_caves[i], out,
-                                   erc, applied, applied_count);
-            }
-        }
-    }
-    if (reader_stock) {
-        for (size_t i = 0; i < FS_PATCH_READER_CAVES; i++) {
-            Result erc = 0;
-            const SiteOutcome out = installOne(
-                reader_caves[i], zero16, reader_code[i],
-                FS_PATCH_CODE_CAVE_BYTES, applied, &applied_count, &erc);
-            if (out != SITE_OK) {
-                return siteFailure("reader cave", reader_caves[i], out, erc,
-                                   applied, applied_count);
-            }
-        }
-    }
-
-    if (hdr1_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(hdr1, &hdr1_orig, &nop, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("hdr1", hdr1, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (hdr2_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(hdr2, &hdr2_orig, &nop, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("hdr2", hdr2, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (hc_stock) {
-        Result erc = 0;
-        SiteOutcome out = installOne(hdrcrypto, &hc_orig, &hc_new, 4u,
-                                     applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("header-crypto", hdrcrypto, out, erc, applied,
-                               applied_count);
-        }
-        out = installOne(hdrcrypto_ret, &hc_ret_orig, &hc_ret_new, 4u,
-                         applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("header-crypto return", hdrcrypto_ret, out,
-                               erc, applied, applied_count);
-        }
-    }
-    if (verify_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(verifyhdr, &verify_orig,
-                                           &verify_new, 4u, applied,
-                                           &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("header-verify", verifyhdr, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (codeinfo_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(codeinfo, &codeinfo_orig,
-                                           &codeinfo_branch, 4u, applied,
-                                           &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("code-info", codeinfo, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (reader_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(reader, &reader_orig,
-                                           &reader_branch, 4u, applied,
-                                           &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("reader", reader, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (gate_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(gate, &gate_orig, &nop, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("SD gate", gate, out, erc, applied,
-                               applied_count);
-        }
-    }
-    if (ext_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(externalkey, &ext_orig, &nop, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("external-key gate", externalkey, out, erc,
-                               applied, applied_count);
-        }
-    }
-    if (bypass_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(bypass, &bypass_orig, &nop, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("ticket-save mount", bypass, out, erc,
-                               applied, applied_count);
-        }
-    }
-    if (keep_stock) {
-        Result erc = 0;
-        const SiteOutcome out = installOne(keep, &keep_orig, &keep_new, 4u,
-                                           applied, &applied_count, &erc);
-        if (out != SITE_OK) {
-            return siteFailure("ticket-save release", keep, out, erc,
-                               applied, applied_count);
-        }
-    }
-
-    g_state.text_base = base;
-    g_state.text_size = size;
-    logLine("fs: patches applied (codeinfo first=0x%llx, "
-            "reader first=0x%llx, hdrcrypto=0x%llx, gate=0x%llx, "
-            "externalkey=0x%llx, bypass=0x%llx, keep=0x%llx)",
-            (unsigned long long)(codeinfo_stock ? codeinfo_caves[0] : 0u),
-            (unsigned long long)(reader_stock ? reader_caves[0] : 0u),
-            (unsigned long long)hdrcrypto, (unsigned long long)gate,
-            (unsigned long long)externalkey, (unsigned long long)bypass,
-            (unsigned long long)keep);
-    return APPLY_OK;
+    logLine("fs: FS patch state is mixed or unknown; reboot required");
+    failPermanent("FS code does not match firmware 23.0.1");
+    return APPLY_FATAL;
 }
-
 /* Changes execute permission on one page of our own heap mapped through RO.
  * kaiHEN's RO service calls svcSetProcessMemoryPermission on our process,
  * which makes the kernel invalidate every core's instruction cache. This

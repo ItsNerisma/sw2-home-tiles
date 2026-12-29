@@ -7,7 +7,7 @@
 #define ARM_NOP 0xd503201fu
 #define ARM_RET 0xd65f03c0u
 
-enum { OP_RAW, OP_C19, OP_B, OP_BL, OP_BACK };
+enum { OP_RAW, OP_C19, OP_TB_AND1, OP_TB_C19, OP_B, OP_BL, OP_BACK };
 
 typedef struct {
     uint32_t word;
@@ -22,6 +22,8 @@ typedef struct {
 #define READER_DONE 31u
 #define READER_CONT 36u
 #define READER_MAX_OPS 38u
+#define HDRCRYPTO_MAX_OPS 21u
+#define HDRCRYPTO_PLAIN 19u
 #define PATCH_MAX_OPS 40u
 #define PATCH_MAX_CAVES 16u
 #define PATCH_MAX_SLOTS 4u
@@ -68,10 +70,10 @@ static const PatchOp g_codeInfoOps[CI_MAX_OPS] = {
 /* SeedSwap's "NCA reader" wrapper (plugin/source/sig.c READER) around
  * FUN_0002de60: call the original with the requested mode; if it fails, the
  * mode byte is 1 and the output object exists, retry with the mode byte
- * cleared (mode 0 -> FUN_002dfe0, whose sign1/sign2 branches are NOP'd by
- * hdr1/hdr2) and mark the object's byte 3 on success. Ops 36-37 are the
- * trampoline used by the two BLs: it re-runs the original pacibsp and jumps
- * back to site+4. */
+ * cleared (mode 0 -> FUN_002dfe0, whose hdr1/hdr2 checks skip only Home
+ * Tiles) and mark the object's byte 3 on success. Stock titles rely on this
+ * fallback too. Ops 36-37 are the trampoline used by the two BLs: it re-runs
+ * the original pacibsp and jumps back to site+4. */
 static const PatchOp g_readerOps[READER_MAX_OPS] = {
     {0xa9bc7bfdu, OP_RAW, 0}, /* stp x29, x30, [sp, #-0x40]! */
     {0x910003fdu, OP_RAW, 0}, /* mov x29, sp */
@@ -111,6 +113,56 @@ static const PatchOp g_readerOps[READER_MAX_OPS] = {
     {ARM_RET, OP_RAW, 0},
     {0xd503237fu, OP_RAW, 0}, /* pacibsp (original first instruction) */
     {0x14000000u, OP_BACK, 0},
+};
+
+/* The XTS header transform receives a block in x1 and the current tweak in
+ * x3. Only Home Tiles data skips the transform: after the header checks the
+ * storage wrapper's tweak base is stamped with HDRCHECK_MAGIC, and before
+ * that stamp the header blocks carry the IWasHere mark or the Home Tiles
+ * title ID. Every other title keeps the stock decryption path, including
+ * partial blocks whose zeroed prefix looks like plaintext. */
+static const PatchOp g_headerCryptoOps[HDRCRYPTO_MAX_OPS] = {
+    {0xf9400069u, OP_RAW, 0}, /* ldr x9, [x3] (tweak base low qword) */
+    {0xd288e92au, OP_RAW, 0}, /* movz x10, #0x4749 */
+    {0xf2a9a82au, OP_RAW, 0}, /* movk x10, #0x4d41, lsl 16 */
+    {0xf2ca6aeau, OP_RAW, 0}, /* movk x10, #0x5357, lsl 32 */
+    {0xeb0a013fu, OP_RAW, 0}, /* cmp x9, x10 */
+    {0x54000000u, OP_C19, HDRCRYPTO_PLAIN}, /* b.eq plaintext */
+    {0xb9400029u, OP_RAW, 0}, /* ldr w9, [x1] */
+    {0x528ae92au, OP_RAW, 0}, /* movz w10, #0x5749 */
+    {0x72ae6c2au, OP_RAW, 0}, /* movk w10, #0x7361, lsl 16 */
+    {0x6b0a013fu, OP_RAW, 0}, /* cmp w9, w10 */
+    {0x54000000u, OP_C19, HDRCRYPTO_PLAIN}, /* b.eq plaintext */
+    {0xf9400829u, OP_RAW, 0}, /* ldr x9, [x1, #0x10] */
+    {0xd355fd29u, OP_RAW, 0}, /* lsr x9, x9, #21 */
+    {0xd2c0040au, OP_RAW, 0}, /* movz x10, #0x20, lsl #32 */
+    {0xf2a0f00au, OP_RAW, 0}, /* movk x10, #0x780, lsl #16 */
+    {0xeb0a013fu, OP_RAW, 0}, /* cmp x9, x10 */
+    {0x54000000u, OP_C19, HDRCRYPTO_PLAIN}, /* b.eq plaintext */
+    {0xd10283ffu, OP_RAW, 0}, /* sub sp, sp, #0xa0 */
+    {0x14000000u, OP_BACK, 0}, /* b site+4 */
+    {0x2a1f03e0u, OP_RAW, 0}, /* mov w0, wzr */
+    {0xd65f0fffu, OP_RAW, 0}, /* retab */
+};
+
+/* The header-check branches reject unsigned NCAs. Home Tiles skip them and
+ * stamp the magic tweak base into the storage wrapper (x24) so later reads of
+ * this NCA also bypass XTS; all other titles replay the stock TBZ/TBNZ. */
+static const PatchOp g_headerCheckOps[] = {
+    {0xf94123e9u, OP_RAW, 0}, /* ldr x9, [sp, #0x240] */
+    {0xd355fd29u, OP_RAW, 0}, /* lsr x9, x9, #21 */
+    {0xd2c0040au, OP_RAW, 0}, /* movz x10, #0x20, lsl #32 */
+    {0xf2a0f00au, OP_RAW, 0}, /* movk x10, #0x780, lsl #16 */
+    {0xeb0a013fu, OP_RAW, 0}, /* cmp x9, x10 */
+    {0x54000000u, OP_C19, 9u}, /* b.eq home */
+    {0u, OP_TB_AND1, 0},
+    {0u, OP_TB_C19, 0},
+    {0x14000000u, OP_BACK, 0}, /* stock path returns to site+4 */
+    {0xd288e92au, OP_RAW, 0}, /* movz x10, #0x4749 */
+    {0xf2a9a82au, OP_RAW, 0}, /* movk x10, #0x4d41, lsl 16 */
+    {0xf2ca6aeau, OP_RAW, 0}, /* movk x10, #0x5357, lsl 32 */
+    {0xf9000f0au, OP_RAW, 0}, /* str x10, [x24, #0x18] */
+    {0x14000000u, OP_BACK, 0}, /* home path returns to site+4 */
 };
 
 static bool opIsTerminal(const PatchOp* op) {
@@ -160,32 +212,104 @@ static void putLe32(uint8_t* out, uint32_t value) {
     out[3] = (uint8_t)((value >> 24) & 0xffu);
 }
 
+static bool relativeDelta(uint64_t from, uint64_t to, int64_t* delta) {
+    if (!delta) {
+        return false;
+    }
+    if (to >= from) {
+        const uint64_t distance = to - from;
+        if (distance > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *delta = (int64_t)distance;
+    } else {
+        const uint64_t distance = from - to;
+        if (distance > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *delta = -(int64_t)distance;
+    }
+    return true;
+}
+
+static int64_t signExtend(uint32_t value, unsigned bits) {
+    const uint32_t sign = 1u << (bits - 1u);
+    const uint32_t mask = (1u << bits) - 1u;
+    value &= mask;
+    return (value & sign) ? -(int64_t)((1u << bits) - value)
+                          : (int64_t)value;
+}
+
+static bool addRelative(uint64_t from, int64_t delta, uint64_t* to) {
+    if (!to) {
+        return false;
+    }
+    if (delta >= 0) {
+        if ((uint64_t)delta > UINT64_MAX - from) {
+            return false;
+        }
+        *to = from + (uint64_t)delta;
+    } else {
+        const uint64_t distance = (uint64_t)(-delta);
+        if (distance > from) {
+            return false;
+        }
+        *to = from - distance;
+    }
+    return true;
+}
+
 bool fsPatchMakeBranch(uint32_t opcode, uint64_t from, uint64_t to,
                        uint32_t* out) {
-    if (!out || (from & 3u) != 0u || (to & 3u) != 0u) {
+    int64_t delta = 0;
+    if (!out || (opcode != ARM_B && opcode != ARM_BL) ||
+        (from & 3u) != 0u || (to & 3u) != 0u ||
+        !relativeDelta(from, to, &delta) ||
+        delta < -((int64_t)1 << 27) || delta >= ((int64_t)1 << 27)) {
         return false;
     }
-    const int64_t delta = (int64_t)(to - from);
-    if (delta < -((int64_t)1 << 27) || delta >= ((int64_t)1 << 27)) {
-        return false;
-    }
-    const int64_t immediate = delta / 4;
-    *out = opcode | ((uint32_t)immediate & 0x03ffffffu);
+    *out = opcode | (((uint32_t)(delta / 4)) & 0x03ffffffu);
     return true;
 }
 
 static bool makeCondBranch19(uint32_t opcode, uint64_t from, uint64_t to,
                              uint32_t* out) {
-    if (!out || (from & 3u) != 0u || (to & 3u) != 0u) {
+    int64_t delta = 0;
+    if (!out || (from & 3u) != 0u || (to & 3u) != 0u ||
+        !relativeDelta(from, to, &delta) ||
+        delta < -((int64_t)1 << 20) || delta >= ((int64_t)1 << 20)) {
         return false;
     }
-    const int64_t delta = (int64_t)(to - from);
-    if (delta < -((int64_t)1 << 20) || delta >= ((int64_t)1 << 20)) {
-        return false;
-    }
-    const int64_t immediate = delta / 4;
-    *out = opcode | (((uint32_t)immediate & 0x7ffffu) << 5);
+    *out = opcode | ((((uint32_t)(delta / 4)) & 0x7ffffu) << 5);
     return true;
+}
+
+static bool decodeBranch(uint32_t word, uint64_t from, unsigned bits,
+                         unsigned shift, uint64_t* target) {
+    if (!target || (from & 3u) != 0u) {
+        return false;
+    }
+    const uint32_t immediate = (word >> shift) & ((1u << bits) - 1u);
+    const int64_t delta = signExtend(immediate, bits) * 4;
+    return addRelative(from, delta, target);
+}
+
+bool fsPatchDecodeBranchTarget(uint32_t branch, uint64_t site,
+                               uint64_t* target) {
+    if ((branch & 0x7c000000u) != ARM_B) {
+        return false;
+    }
+    return decodeBranch(branch, site, 26u, 0u, target);
+}
+
+static bool decodeTestTarget(uint32_t word, uint64_t site,
+                             uint64_t* target) {
+    const uint32_t type = word & 0x7f000000u;
+    if ((type != 0x36000000u && type != 0x37000000u) ||
+        (word & 0x00f80000u) != 0u || (site & 3u) != 0u) {
+        return false;
+    }
+    return decodeBranch(word, site, 14u, 5u, target);
 }
 
 static bool buildProgram(const PatchOp* ops, size_t len, uint64_t site,
@@ -199,12 +323,17 @@ static bool buildProgram(const PatchOp* ops, size_t len, uint64_t site,
         if ((caves[i] & 15u) != 0u) {
             return false;
         }
+        for (size_t j = 0; j < i; j++) {
+            if (caves[j] == caves[i]) {
+                return false;
+            }
+        }
     }
     int cave[PATCH_MAX_OPS];
     int slot[PATCH_MAX_OPS];
     bool link[PATCH_MAX_CAVES];
     const int needed = placeOps(ops, len, (int)cave_count, cave, slot, link);
-    if (needed != (int)cave_count) {
+    if (needed <= 0 || needed > (int)cave_count) {
         return false;
     }
 
@@ -218,10 +347,32 @@ static bool buildProgram(const PatchOp* ops, size_t len, uint64_t site,
         uint32_t word = op->word;
         switch (op->kind) {
         case OP_C19:
-            if (!makeCondBranch19(op->word, at[i], at[op->target], &word)) {
+            if (op->target >= len ||
+                !makeCondBranch19(op->word, at[i], at[op->target], &word)) {
                 return false;
             }
             break;
+        case OP_TB_AND1: {
+            if ((op->word & 0x00f80000u) != 0u ||
+                (op->word & 0x80000000u) != 0u ||
+                ((op->word & 0x7f000000u) != 0x36000000u &&
+                 (op->word & 0x7f000000u) != 0x37000000u)) {
+                return false;
+            }
+            word = 0x12000009u | ((op->word & 0x1fu) << 5);
+            break;
+        }
+        case OP_TB_C19: {
+            const uint32_t base = (op->word & 0x01000000u) != 0u
+                                      ? 0x35000009u
+                                      : 0x34000009u;
+            uint64_t target = 0;
+            if (!decodeTestTarget(op->word, site, &target) ||
+                !makeCondBranch19(base, at[i], target, &word)) {
+                return false;
+            }
+            break;
+        }
         case OP_B:
             if (!fsPatchMakeBranch(ARM_B, at[i], at[op->target], &word)) {
                 return false;
@@ -244,7 +395,7 @@ static bool buildProgram(const PatchOp* ops, size_t len, uint64_t site,
                     (size_t)slot[i] * 4u,
                 word);
     }
-    for (size_t c = 0; c + 1u < cave_count; c++) {
+    for (size_t c = 0; c + 1u < (size_t)needed; c++) {
         if (!link[c]) {
             continue;
         }
@@ -275,4 +426,28 @@ bool fsPatchBuildReader(const uint64_t caves[FS_PATCH_READER_CAVES],
                                   [FS_PATCH_CODE_CAVE_BYTES]) {
     return buildProgram(g_readerOps, READER_MAX_OPS, site, caves,
                         FS_PATCH_READER_CAVES, &out[0][0]);
+}
+
+bool fsPatchBuildHeaderCrypto(
+    const uint64_t caves[FS_PATCH_HDRCRYPTO_CAVES], uint64_t site,
+    uint8_t out[FS_PATCH_HDRCRYPTO_CAVES][FS_PATCH_CODE_CAVE_BYTES]) {
+    return buildProgram(g_headerCryptoOps, HDRCRYPTO_MAX_OPS, site, caves,
+                        FS_PATCH_HDRCRYPTO_CAVES, &out[0][0]);
+}
+
+bool fsPatchBuildHeaderCheck(const uint64_t caves[FS_PATCH_HDRCHECK_CAVES],
+                             uint64_t site, uint32_t stock_branch,
+                             uint8_t out[FS_PATCH_HDRCHECK_CAVES]
+                                       [FS_PATCH_CODE_CAVE_BYTES]) {
+    const uint32_t type = stock_branch & 0x7f000000u;
+    if ((type != 0x36000000u && type != 0x37000000u) ||
+        (stock_branch & 0x00f80000u) != 0u) {
+        return false;
+    }
+    PatchOp ops[sizeof(g_headerCheckOps) / sizeof(g_headerCheckOps[0])];
+    memcpy(ops, g_headerCheckOps, sizeof(ops));
+    ops[6].word = stock_branch;
+    ops[7].word = stock_branch;
+    return buildProgram(ops, sizeof(ops) / sizeof(ops[0]), site, caves,
+                        FS_PATCH_HDRCHECK_CAVES, &out[0][0]);
 }
