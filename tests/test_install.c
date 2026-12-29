@@ -361,6 +361,48 @@ static void testNroInstall(void) {
     (void)unlink(MOUNTER_IDS_PATH);
 }
 
+static void testConsoleDeletion(void) {
+    resetMocks();
+    (void)unlink(MOUNTER_IDS_PATH);
+    bool adopted[MOUNTER_TITLE_ID_COUNT] = {false};
+    writeNso("./switch/apps/tool.nso");
+    assert(installStart("."));
+    const uint64_t base = installTitleBase();
+    assert(titlesInitialize(base, installAllowsTitleId, classifyNso));
+    syncTitles(adopted);
+    const MounterTitleRecord* installed[MOUNTER_TITLE_ID_COUNT] = {0};
+    installPoll(0, installed);
+    assert(g_register_count == 1u);
+    const uint64_t id = g_registered[0];
+
+    // The poll that detects the deletion must not reinstall the tile.
+    syncTitles(adopted);
+    g_deleted_id = id;
+    installPoll(0, installed);
+    assert(g_register_count == 1u);
+    char hex[17];
+    titleIdFormat(id, hex);
+    char marker[256];
+    snprintf(marker, sizeof(marker), "%s/%s", MOUNTER_HIDDEN_DIR, hex);
+    assert(access(marker, F_OK) == 0);
+
+    // The marker keeps the tile hidden after a restart.
+    installStop(0);
+    g_deleted_id = 0;
+    assert(installStart("."));
+    assert(titlesInitialize(base, installAllowsTitleId, classifyNso));
+    syncTitles(adopted);
+    installPoll(0, installed);
+    assert(g_register_count == 1u);
+
+    // Deleting the marker brings the tile back.
+    assert(unlink(marker) == 0);
+    syncTitles(adopted);
+    installPoll(0, installed);
+    assert(g_register_count == 2u && g_registered[1] == id);
+    installStop(0);
+}
+
 static void testNoDonor(void) {
     assert(remove(TEST_CONFIG "/donor.npdm") == 0);
     assert(remove(TEST_CONFIG "/codeinfo.bin") == 0);
@@ -405,8 +447,9 @@ int main(void) {
     testFreshInstall();
     testNroInstall();
     testAdoptAndRepair();
+    testConsoleDeletion();
     testNoDonor();
     testAcquireFromInstalled();
-    puts("kaiHEN: NSO/NRO install, adoption, repair and donor tests passed");
+    puts("kaiHEN: NSO/NRO install, adoption, repair, deletion and donor tests passed");
     return 0;
 }

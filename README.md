@@ -46,6 +46,8 @@ The plugin scans at startup and every five seconds after that. It waits for two 
 
 `hidden.txt` hides every homebrew with a listed file name, including one in a subfolder. Names are case-insensitive, and blank lines or lines starting with `#` are ignored. The older `hidden/` markers named after the homebrew or with the 16-digit ID from `ids.txt` still work.
 
+You can also delete a tile from the HOME Menu like any other software. The app's file stays on the SD card, and the plugin keeps the tile hidden by creating a file named after its 16-digit ID in `/switch/sw2-home-tiles/config/hidden/`. Open these files to see which app each one hides, and delete one to bring its tile back. Keep the plugin running for at least five seconds after deleting a tile, otherwise the tile returns the next time the plugin starts.
+
 Removing an NRO hides its tile but leaves the installed content on the console. Removing an NSO also removes its installed content. Back up `ids.txt` before changing your setup so you keep the link between apps and tiles.
 
 A normal console shutdown removes the tiles the plugin added. The installed content stays on the console, and the tiles return the next time the plugin starts.

@@ -854,6 +854,9 @@ void titlesHide(uint64_t title_id) {
     ok = ok && idsCommitSd();
     g_hidden[index] = true;
     g_hide_failed[index] = !ok;
+    /* The current poll may still read the catalog; without this it would
+     * reinstall the title it just hid. */
+    applyHidden();
     if (!ok) {
         logLine("titles: cannot write %s; hidden until restart", path);
     }
