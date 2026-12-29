@@ -37,12 +37,11 @@
  * drop the `tbz` at 0x11bfe4 and let donor acquisition register external
  * keys through its own FS session. */
 #define FS_PATCH_EXTERNALKEY_OFFSET 0x11bfe4u
-/* The ticket save 0x80000000000000e1 is also mounted by ES. The mount
- * registry rejects a second mount with 0xe02 at the existing-entry mode
- * check (0x1632d8), and releasing a mount removes the shared entry at
- * 0x1623ac so it cannot be opened again until FS restarts. NOP the check
- * and force the release branch to return so the ticket store stays
- * readable across attempts. */
+/* The mount registry's existing-entry check (0x1632d8) and release path
+ * (0x1623ac) are shared by every filesystem, not just the ticket save E1.
+ * Patching them globally breaks updated game-card launches that mount the
+ * card and update storage together, so these sites must stay stock. They
+ * are still checked below to reject an old patched FS until the next reboot. */
 #define FS_PATCH_BYPASS_OFFSET 0x1632d8u
 #define FS_PATCH_KEEP_OFFSET 0x1623acu
 
@@ -60,7 +59,6 @@
 #define FS_PATCH_EXTERNALKEY_STOCK 0x36000120u
 #define FS_PATCH_BYPASS_STOCK 0x37001668u
 #define FS_PATCH_KEEP_STOCK 0x370004c8u
-#define FS_PATCH_KEEP_PATCHED 0x14000026u
 
 #define ARM_NOP 0xd503201fu
 #define ARM_B 0x14000000u
@@ -624,17 +622,21 @@ static ApplyOutcome applyAll(void) {
         isBranchInText(reader_word, reader, base, size);
     const bool gate_patched = gate_word == ARM_NOP;
     const bool ext_patched = externalkey_word == ARM_NOP;
-    const bool bypass_patched = bypass_word == ARM_NOP;
-    const bool keep_patched = keep_word == FS_PATCH_KEEP_PATCHED;
 
     const bool legacy_nop_hdr = hdr1_word == ARM_NOP || hdr2_word == ARM_NOP;
     const bool legacy_hc = hc_word == FS_PATCH_HDRCRYPTO_BYPASS &&
                            hc_ret_word == FS_PATCH_HDRCRYPTO_RET;
     const bool legacy_verify = verify_word == FS_PATCH_VERIFYHDR_BYPASS;
-    if (legacy_nop_hdr || legacy_hc || legacy_verify) {
+    const bool legacy_mount_patches =
+        bypass_word != FS_PATCH_BYPASS_STOCK ||
+        keep_word != FS_PATCH_KEEP_STOCK;
+    if (legacy_nop_hdr || legacy_hc || legacy_verify ||
+        legacy_mount_patches) {
         failPermanent("reboot required to replace legacy FS patches");
         return APPLY_FATAL;
     }
+    logLine("fs: mount registry left stock (bypass=%08x keep=%08x)",
+            (unsigned)bypass_word, (unsigned)keep_word);
 
     const bool all_stock = hdr1_stock && hdr2_stock && hc_stock &&
                            verify_stock && reader_stock && codeinfo_stock &&
@@ -770,9 +772,6 @@ static ApplyOutcome applyAll(void) {
             {"SD gate", gate, FS_PATCH_GATE_STOCK, ARM_NOP},
             {"external-key gate", externalkey, FS_PATCH_EXTERNALKEY_STOCK,
              ARM_NOP},
-            {"ticket-save mount", bypass, FS_PATCH_BYPASS_STOCK, ARM_NOP},
-            {"ticket-save release", keep, FS_PATCH_KEEP_STOCK,
-             FS_PATCH_KEEP_PATCHED},
         };
         for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
             Result erc = 0;
@@ -802,7 +801,7 @@ static ApplyOutcome applyAll(void) {
     const bool all_patched = hdr1_patched && hdr2_patched && hc_patched &&
                              verify_stock && reader_patched &&
                              codeinfo_patched && gate_patched &&
-                             ext_patched && bypass_patched && keep_patched;
+                             ext_patched && bypass_stock && keep_stock;
     if (all_patched) {
         g_state.text_base = base;
         g_state.text_size = size;
