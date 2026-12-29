@@ -46,6 +46,7 @@
 #define KAIHEN_RO_RELEASE_JIT_CODE 65012u
 #define KAIHEN_RO_RELEASE_NROS 65016u
 #define HEN_GET_FILESYSTEM_ROOT 16u
+#define HEN_GET_PROCESS_HANDLE 18u
 #define HEN_GET_SERVICE_MANAGER 19u
 #define HEN_GET_LOADER_ROOT 23u
 
@@ -143,6 +144,58 @@ static char g_next_path[NRO_NEXT_PATH_BYTES];
 static char g_next_argv[NRO_NEXT_ARGV_BYTES];
 static u8 g_saved_tls[NRO_SAVED_TLS_BYTES];
 static const char g_loader_info[] = "sw2-home-tiles nro-host";
+
+#define NRO_HOST_DEBUG_BSD_KEY 0x4f444247u
+#define NRO_HOST_FRAME_COUNTER_KEY 0x4f465053u
+#define NRO_HOST_FRAME_COUNTER_VERSION 2u
+#define KAIHEN_FPS_MAGIC UINT64_C(0x3130305350464B48) /* HKFPS001 */
+#define KAIHEN_FPS_VERSION 2u
+
+/* Layout of kaiHEN's KaihenFps version 2, which Status Monitor reads from
+ * the loader process. A counting library updates it through the OFPS
+ * entry; the loader only resets it for each program. */
+typedef struct {
+    u64 magic;
+    u32 version;
+    u32 status;
+    u32 seq;
+    u32 modules;
+    u32 links;
+    u32 fps;
+    u64 frames;
+    u64 last_tick;
+    u32 ticks[10];
+    u32 ticks_pos;
+    u32 windows;
+    u32 window_fps[4];
+    u32 reserved;
+} KaihenFps;
+
+_Static_assert(__builtin_offsetof(KaihenFps, reserved) == 0x70,
+               "KaihenFps version 2 layout");
+
+static volatile KaihenFps g_frame_counter __attribute__((aligned(64))) = {
+    .magic = KAIHEN_FPS_MAGIC,
+    .version = KAIHEN_FPS_VERSION,
+};
+
+static void resetFrameCounter(void) {
+    volatile KaihenFps* const f = &g_frame_counter;
+    __atomic_add_fetch(&f->seq, 1u, __ATOMIC_RELEASE);
+    f->status = 0;
+    f->fps = 0;
+    f->frames = 0;
+    f->last_tick = 0;
+    for (u32 i = 0; i < 10u; i++) {
+        f->ticks[i] = 0;
+    }
+    f->ticks_pos = 0;
+    f->windows = 0;
+    for (u32 i = 0; i < 4u; i++) {
+        f->window_fps[i] = 0;
+    }
+    __atomic_add_fetch(&f->seq, 1u, __ATOMIC_RELEASE);
+}
 
 /* Syscalls that the donor policy allows, as hbloader passes them. Without
  * these hints, libnx's JIT picks the forbidden CodeMemory syscalls instead of
@@ -501,6 +554,7 @@ static int runNro(const char* initial_path) {
     bool hen_ready = false;
     Service hen = {0};
     Handle fs_root = INVALID_HANDLE;
+    Handle process_handle = INVALID_HANDLE;
 
     for (;;) {
         resetStaging();
@@ -585,6 +639,13 @@ static int runNro(const char* initial_path) {
                     logLine("nro-host: HEN FS root unavailable rc=0x%x",
                             (u32)root_rc);
                 }
+                const Result process_rc = henCloneHandle(
+                    &hen, HEN_GET_PROCESS_HANDLE, &process_handle);
+                if (R_FAILED(process_rc)) {
+                    process_handle = INVALID_HANDLE;
+                    logLine("nro-host: HEN process handle unavailable "
+                            "rc=0x%x", (u32)process_rc);
+                }
             } else {
                 logLine("nro-host: HEN session unavailable rc=0x%x",
                         (u32)rc);
@@ -634,17 +695,21 @@ static int runNro(const char* initial_path) {
                 (unsigned)fs_root, (unsigned)sm_proxy,
                 (unsigned)loader_root, switch2_program ? 1u : 0u);
 
+        resetFrameCounter();
         ConfigEntry entries[20];
         size_t count = 0;
         entries[count++] = (ConfigEntry){
             .Key = EntryType_MainThreadHandle,
             .Flags = 0,
-            .Value = {threadGetCurHandle(), 0},
+            .Value = {envGetMainThreadHandle(), 0},
         };
         entries[count++] = (ConfigEntry){
             .Key = EntryType_ProcessHandle,
             .Flags = 0,
-            .Value = {CUR_PROCESS_HANDLE, 0},
+            .Value = {process_handle != INVALID_HANDLE
+                          ? (u64)process_handle
+                          : (u64)CUR_PROCESS_HANDLE,
+                      0},
         };
         entries[count++] = (ConfigEntry){
             .Key = EntryType_AppletType,
@@ -689,9 +754,20 @@ static int runNro(const char* initial_path) {
             .Value = {randomGet64(), randomGet64()},
         };
         entries[count++] = (ConfigEntry){
+            .Key = EntryType_UserIdStorage,
+            .Flags = 0,
+            .Value = {0, 0},
+        };
+        entries[count++] = (ConfigEntry){
             .Key = EntryType_HosVersion,
             .Flags = 0,
             .Value = {NRO_HOST_HOS_VERSION, NRO_HOST_LOADER_MARKER},
+        };
+        /* hbloader keeps no debug BSD client while an NRO runs. */
+        entries[count++] = (ConfigEntry){
+            .Key = NRO_HOST_DEBUG_BSD_KEY,
+            .Flags = 0,
+            .Value = {0, UINT32_MAX},
         };
         /* HEN's FS root is already initialized, and libounce clones an
          * fsp-srv override without SetCurrentProcess. The override keeps the
@@ -746,6 +822,12 @@ static int runNro(const char* initial_path) {
                 },
             };
         }
+        entries[count++] = (ConfigEntry){
+            .Key = NRO_HOST_FRAME_COUNTER_KEY,
+            .Flags = 0,
+            .Value = {(u64)(uintptr_t)&g_frame_counter,
+                      NRO_HOST_FRAME_COUNTER_VERSION},
+        };
         entries[count++] = (ConfigEntry){
             .Key = EntryType_EndOfList,
             .Flags = 0,
