@@ -778,26 +778,10 @@ static bool loadHiddenList(bool found[MOUNTER_TITLE_ID_COUNT]) {
             complete = false;
             break;
         }
-        char* start = line;
-        if (line_number == 1u && length >= 3u &&
-            (unsigned char)start[0] == 0xef &&
-            (unsigned char)start[1] == 0xbb &&
-            (unsigned char)start[2] == 0xbf) {
-            start += 3;
-        }
-        while (*start == ' ' || *start == '\t') {
-            start++;
-        }
-        if (*start == '\0' || *start == '#') {
-            continue;
-        }
-        char* end = line + length;
-        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
-            end--;
-        }
-        *end = '\0';
-        if (end > start) {
-            markNameHidden(found, start);
+        const char* name =
+            titleHiddenLineName(line, length, line_number == 1u);
+        if (name) {
+            markNameHidden(found, name);
         }
     }
     if (fclose(file) != 0) {

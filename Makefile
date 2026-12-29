@@ -19,6 +19,7 @@ LIBS := -L$(SDK)/lib -lounce_core
 BUILD := build
 APP_NAME := sw2-home-tiles
 include kaihen.mk
+include manager.mk
 MONTER_C_SOURCES := \
     src/mounter/main.c \
     src/mounter/boot.c \
@@ -198,7 +199,7 @@ $(BUILD)/test_power: tests/test_power.c src/mounter/power.c src/mounter/power.h 
 	    src/mounter/power.c -o $@
 
 test: $(BUILD)/test_formats $(BUILD)/test_sync $(BUILD)/test_titles \
-      $(BUILD)/test_install $(BUILD)/test_power test-kaihen
+      $(BUILD)/test_install $(BUILD)/test_power test-kaihen test-manager
 	./$(BUILD)/test_formats
 	./$(BUILD)/test_titles
 	./$(BUILD)/test_install

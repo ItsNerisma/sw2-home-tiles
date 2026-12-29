@@ -1,0 +1,345 @@
+#include "manager/ui.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <stb_truetype.h>
+
+#include "manager/icons.h"
+
+#define MAX_FONTS 6u
+
+/* Layout, in pixels */
+
+#define MARGIN 60
+#define HEADER_LINE_TOP 87
+#define FOOTER_LINE_TOP 648
+#define FOOTER_MIDDLE 685
+#define COLUMN_COUNT 5
+#define ROW_COUNT 2
+#define GRID_LEFT 100
+#define GRID_TOP 124
+#define COLUMN_PITCH (ICON_SIZE_PX + 60)
+#define ROW_PITCH 261
+#define NAME_WIDTH (ICON_SIZE_PX + 40)
+#define FRAME_GAP 5
+#define FRAME_THICKNESS 4
+#define SCROLL_LEFT 1236
+#define SCROLL_HEIGHT (FOOTER_LINE_TOP - 24 - GRID_TOP)
+
+/* 0xRRGGBB */
+
+#define BACKGROUND 0x2D2D2D
+#define LINE 0x777777
+#define TEXT 0xFFFFFF
+#define DIM_TEXT 0x999999
+#define ACCENT 0x19D3E0
+
+typedef struct {
+    uint32_t* pixels;
+    size_t stride_px;
+} Canvas;
+
+void uiMove(Ui* ui, int columns, int rows) {
+    const int count = (int)ui->catalog->count;
+    if (count == 0) {
+        return;
+    }
+    const int row = (int)ui->selected / COLUMN_COUNT;
+    const int column = (int)ui->selected % COLUMN_COUNT + columns;
+    const int last_row = (count - 1) / COLUMN_COUNT;
+    if (column < 0 || column >= COLUMN_COUNT || row + rows < 0 ||
+        row + rows > last_row) {
+        return;
+    }
+    int selected = (row + rows) * COLUMN_COUNT + column;
+    if (selected >= count) {
+        /* The last row can be shorter than the one above. */
+        selected = count - 1;
+    }
+    ui->selected = (size_t)selected;
+    const size_t selected_row = ui->selected / COLUMN_COUNT;
+    if (selected_row < ui->first_row) {
+        ui->first_row = selected_row;
+    } else if (selected_row >= ui->first_row + ROW_COUNT) {
+        ui->first_row = selected_row - ROW_COUNT + 1;
+    }
+}
+
+/* Shapes */
+
+static void blend(const Canvas* canvas, int x, int y, uint32_t rgb,
+                  float coverage) {
+    if (x < 0 || y < 0 || x >= UI_WIDTH_PX || y >= UI_HEIGHT_PX ||
+        coverage <= 0) {
+        return;
+    }
+    uint8_t* pixel =
+        (uint8_t*)&canvas->pixels[(size_t)y * canvas->stride_px + (size_t)x];
+    for (int i = 0; i < 3; i++) {
+        const float target = (float)(rgb >> (16 - 8 * i) & 0xFF);
+        pixel[i] = (uint8_t)((float)pixel[i] +
+                             (target - (float)pixel[i]) * coverage + 0.5f);
+    }
+}
+
+/* The box must be inside the screen. */
+static void drawBox(const Canvas* canvas, int left, int top, int width,
+                    int height, uint32_t rgb) {
+    uint32_t color = 0;
+    const uint8_t bytes[4] = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                              (uint8_t)rgb, 0xFF};
+    memcpy(&color, bytes, sizeof(color));
+    for (int y = top; y < top + height; y++) {
+        uint32_t* row = canvas->pixels + (size_t)y * canvas->stride_px;
+        for (int x = left; x < left + width; x++) {
+            row[x] = color;
+        }
+    }
+}
+
+static void drawDisc(const Canvas* canvas, int center_x, int center_y,
+                     int radius, uint32_t rgb) {
+    for (int y = -radius; y < radius; y++) {
+        for (int x = -radius; x < radius; x++) {
+            const float distance = hypotf((float)x + 0.5f, (float)y + 0.5f);
+            blend(canvas, center_x + x, center_y + y, rgb,
+                  fminf(fmaxf((float)radius + 0.5f - distance, 0), 1));
+        }
+    }
+}
+
+static void drawFrame(const Canvas* canvas, int left, int top) {
+    const int inset = FRAME_GAP + FRAME_THICKNESS;
+    const int size = ICON_SIZE_PX + 2 * inset;
+    left -= inset;
+    top -= inset;
+    drawBox(canvas, left, top, size, FRAME_THICKNESS, ACCENT);
+    drawBox(canvas, left, top + size - FRAME_THICKNESS, size, FRAME_THICKNESS,
+            ACCENT);
+    drawBox(canvas, left, top, FRAME_THICKNESS, size, ACCENT);
+    drawBox(canvas, left + size - FRAME_THICKNESS, top, FRAME_THICKNESS, size,
+            ACCENT);
+}
+
+static void drawIcon(const Canvas* canvas, const uint32_t* icon, int left,
+                     int top, bool faded) {
+    for (int y = 0; y < ICON_SIZE_PX; y++) {
+        for (int x = 0; x < ICON_SIZE_PX; x++) {
+            const uint8_t* pixel = (const uint8_t*)&icon[y * ICON_SIZE_PX + x];
+            uint32_t rgb = (uint32_t)pixel[0] << 16 | (uint32_t)pixel[1] << 8 |
+                           pixel[2];
+            if (faded) {
+                const uint32_t gray =
+                    (pixel[0] * 54u + pixel[1] * 183u + pixel[2] * 19u) >> 8;
+                rgb = gray * 0x010101u;
+            }
+            blend(canvas, left + x, top + y, rgb, faded ? 0.28f : 1);
+        }
+    }
+}
+
+/* Text */
+
+static stbtt_fontinfo g_fonts[MAX_FONTS];
+static size_t g_font_count;
+
+bool uiAddFont(const uint8_t* data) {
+    const int offset = stbtt_GetFontOffsetForIndex(data, 0);
+    if (g_font_count >= MAX_FONTS || offset < 0 ||
+        !stbtt_InitFont(&g_fonts[g_font_count], data, offset)) {
+        return false;
+    }
+    g_font_count++;
+    return true;
+}
+
+/* Names come from the homebrew files and may not be valid UTF-8. An invalid
+ * byte becomes a question mark. */
+static int nextCharacter(const char** cursor) {
+    const uint8_t* bytes = (const uint8_t*)*cursor;
+    const int extra = bytes[0] < 0x80                       ? 0
+                      : bytes[0] >= 0xC2 && bytes[0] < 0xE0 ? 1
+                      : bytes[0] >= 0xE0 && bytes[0] < 0xF0 ? 2
+                      : bytes[0] >= 0xF0 && bytes[0] < 0xF5 ? 3
+                                                            : -1;
+    int character = extra <= 0 ? bytes[0] : bytes[0] & (0x3F >> extra);
+    for (int i = 1; i <= extra; i++) {
+        if ((bytes[i] & 0xC0) != 0x80) {
+            *cursor += 1;
+            return '?';
+        }
+        character = character << 6 | (bytes[i] & 0x3F);
+    }
+    *cursor += extra < 0 ? 1 : extra + 1;
+    return extra < 0 ? '?' : character;
+}
+
+static const stbtt_fontinfo* findFont(int character) {
+    for (size_t i = 0; i < g_font_count; i++) {
+        if (stbtt_FindGlyphIndex(&g_fonts[i], character) != 0) {
+            return &g_fonts[i];
+        }
+    }
+    return &g_fonts[0];
+}
+
+static float advanceOf(int character, float size) {
+    const stbtt_fontinfo* font = findFont(character);
+    int advance = 0, bearing = 0;
+    stbtt_GetCodepointHMetrics(font, character, &advance, &bearing);
+    return (float)advance * stbtt_ScaleForMappingEmToPixels(font, size);
+}
+
+static float measureText(const char* text, float size) {
+    float width = 0;
+    while (*text != '\0') {
+        width += advanceOf(nextCharacter(&text), size);
+    }
+    return width;
+}
+
+/* Draws one line, centered vertically on middle. Returns where it ends. */
+static float drawText(const Canvas* canvas, const char* text, float left,
+                      int middle, float size, uint32_t rgb) {
+    /* Capital letters are about 0.72 em high. */
+    const int baseline = middle + (int)(size * 0.36f);
+    while (*text != '\0') {
+        const int character = nextCharacter(&text);
+        const stbtt_fontinfo* font = findFont(character);
+        const float scale = stbtt_ScaleForMappingEmToPixels(font, size);
+        const float whole = floorf(left);
+        int width = 0, height = 0, offset_x = 0, offset_y = 0;
+        uint8_t* bitmap = stbtt_GetCodepointBitmapSubpixel(
+            font, scale, scale, left - whole, 0, character, &width, &height,
+            &offset_x, &offset_y);
+        for (int i = 0; bitmap && i < width * height; i++) {
+            blend(canvas, (int)whole + offset_x + i % width,
+                  baseline + offset_y + i / width, rgb,
+                  (float)bitmap[i] / 255);
+        }
+        stbtt_FreeBitmap(bitmap, NULL);
+        left += advanceOf(character, size);
+    }
+    return left;
+}
+
+/* A line that is too long ends with three dots. */
+static void drawCentered(const Canvas* canvas, const char* text, int center,
+                         int middle, float size, int max_width, uint32_t rgb) {
+    static const char dots[] = "...";
+    char line[NRO_TITLE_NAME_MAX + sizeof(dots)];
+    (void)snprintf(line, sizeof(line), "%s", text);
+    if (measureText(line, size) > (float)max_width) {
+        const float room = (float)max_width - measureText(dots, size);
+        const char* end = line;
+        float width = 0;
+        for (const char* next = line; *next != '\0'; end = next) {
+            width += advanceOf(nextCharacter(&next), size);
+            if (width > room) {
+                break;
+            }
+        }
+        memcpy(line + (end - line), dots, sizeof(dots));
+    }
+    drawText(canvas, line, (float)center - measureText(line, size) / 2, middle,
+             size, rgb);
+}
+
+/* Screen */
+
+static void drawHeader(const Canvas* canvas, const Catalog* catalog) {
+    size_t shown = 0;
+    for (size_t i = 0; i < catalog->count; i++) {
+        shown += !catalog->tiles[i].hidden;
+    }
+    const float end = drawText(canvas, "Home Tiles", MARGIN, 45, 28, TEXT);
+    if (catalog->count > 0) {
+        char count[48];
+        (void)snprintf(count, sizeof(count), "%zu of %zu shown", shown,
+                       catalog->count);
+        drawText(canvas, count, end + 20, 48, 18, DIM_TEXT);
+    }
+    drawBox(canvas, MARGIN, HEADER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
+}
+
+static void drawTile(const Ui* ui, const Canvas* canvas, size_t index) {
+    const Tile* tile = &ui->catalog->tiles[index];
+    const int left = GRID_LEFT + (int)(index % COLUMN_COUNT) * COLUMN_PITCH;
+    const int top =
+        GRID_TOP + (int)(index / COLUMN_COUNT - ui->first_row) * ROW_PITCH;
+    const uint32_t* icon = iconGet(ui->catalog, index);
+    if (icon) {
+        drawIcon(canvas, icon, left, top, tile->hidden);
+    }
+    if (index == ui->selected) {
+        drawFrame(canvas, left, top);
+    }
+    const int center = left + ICON_SIZE_PX / 2;
+    drawCentered(canvas, tile->name, center, top + ICON_SIZE_PX + 27, 18,
+                 NAME_WIDTH, tile->hidden ? DIM_TEXT : TEXT);
+    drawCentered(canvas, tile->hidden ? "Hidden" : "Shown", center,
+                 top + ICON_SIZE_PX + 50, 15, NAME_WIDTH,
+                 tile->hidden ? DIM_TEXT : ACCENT);
+}
+
+static void drawGrid(const Ui* ui, const Canvas* canvas) {
+    const size_t count = ui->catalog->count;
+    if (count == 0) {
+        drawCentered(canvas, "No homebrew found", UI_WIDTH_PX / 2, 340, 26,
+                     UI_WIDTH_PX, TEXT);
+        drawCentered(canvas,
+                     "Start the sw2-home-tiles plugin, then open this app again.",
+                     UI_WIDTH_PX / 2, 380, 18, UI_WIDTH_PX, DIM_TEXT);
+        return;
+    }
+    const size_t first = ui->first_row * COLUMN_COUNT;
+    for (size_t i = first; i < count && i < first + ROW_COUNT * COLUMN_COUNT;
+         i++) {
+        drawTile(ui, canvas, i);
+    }
+    const int rows = (int)(count - 1) / COLUMN_COUNT + 1;
+    if (rows > ROW_COUNT) {
+        drawBox(canvas, SCROLL_LEFT, GRID_TOP, 4, SCROLL_HEIGHT, 0x444444);
+        drawBox(canvas, SCROLL_LEFT,
+                GRID_TOP + SCROLL_HEIGHT * (int)ui->first_row / rows, 4,
+                SCROLL_HEIGHT * ROW_COUNT / rows, DIM_TEXT);
+    }
+}
+
+/* Draws a button and its label, ending at right. Returns where it starts. */
+static int drawButton(const Canvas* canvas, const char* key, const char* label,
+                      int right) {
+    const int text_left = right - (int)measureText(label, 18);
+    const int center = text_left - 22;
+    drawText(canvas, label, (float)text_left, FOOTER_MIDDLE, 18, TEXT);
+    drawDisc(canvas, center, FOOTER_MIDDLE, 13, TEXT);
+    drawCentered(canvas, key, center, FOOTER_MIDDLE, 17, 26, BACKGROUND);
+    return center - 13;
+}
+
+static void drawFooter(const Ui* ui, const Canvas* canvas) {
+    drawBox(canvas, MARGIN, FOOTER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
+    const int left = drawButton(canvas, "B", "Exit", UI_WIDTH_PX - MARGIN);
+    if (ui->catalog->count > 0) {
+        const bool hidden = ui->catalog->tiles[ui->selected].hidden;
+        drawButton(canvas, "A", hidden ? "Show" : "Hide", left - 36);
+    }
+    if (ui->message) {
+        drawText(canvas, ui->message, MARGIN, FOOTER_MIDDLE, 18, DIM_TEXT);
+    }
+}
+
+void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
+    const Canvas canvas = {pixels, stride_px};
+    drawBox(&canvas, 0, 0, UI_WIDTH_PX, UI_HEIGHT_PX, BACKGROUND);
+    if (g_font_count == 0) {
+        return;
+    }
+    drawHeader(&canvas, ui->catalog);
+    drawGrid(ui, &canvas);
+    drawFooter(ui, &canvas);
+}

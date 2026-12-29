@@ -1,0 +1,299 @@
+#define _DEFAULT_SOURCE
+
+#include "manager/catalog.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
+
+#include "mounter/nso.h"
+
+static bool commitSd(void) {
+#if defined(__SWITCH__)
+    return R_SUCCEEDED(fsdevCommitDevice("sdmc"));
+#else
+    return true;
+#endif
+}
+
+static const char* baseName(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static bool sameFileName(const Tile* tile, const char* name) {
+    return strcasecmp(baseName(tile->path), name) == 0;
+}
+
+/* A marker in hidden/ is named after a title id or a file name. */
+static bool markerMatches(const Tile* tile, const char* marker) {
+    uint64_t title_id = 0;
+    if (titleIdParse16(marker, strlen(marker), &title_id)) {
+        return title_id == tile->title_id;
+    }
+    return sameFileName(tile, marker);
+}
+
+static bool markerPath(char out[NRO_TITLE_FS_PATH_MAX], const char* marker) {
+    const int length = snprintf(out, NRO_TITLE_FS_PATH_MAX, "%s/%s",
+                                MOUNTER_HIDDEN_DIR, marker);
+    return length > 0 && length < (int)NRO_TITLE_FS_PATH_MAX;
+}
+
+/* Reading the hidden state */
+
+static bool readMarkers(Catalog* catalog) {
+    DIR* dir = opendir(MOUNTER_HIDDEN_DIR);
+    if (!dir) {
+        return errno == ENOENT;
+    }
+    for (;;) {
+        errno = 0;
+        const struct dirent* item = readdir(dir);
+        if (!item) {
+            break;
+        }
+        for (size_t i = 0; i < catalog->count; i++) {
+            Tile* tile = &catalog->tiles[i];
+            tile->hidden = tile->hidden || markerMatches(tile, item->d_name);
+        }
+    }
+    const bool complete = errno == 0;
+    closedir(dir);
+    return complete;
+}
+
+/* Calls visit for each name listed in hidden.txt, with the position of the
+ * name in the file. A missing file lists nothing. */
+static bool readHiddenList(const char* mode,
+                           bool (*visit)(FILE* file, long offset,
+                                         const char* name, void* context),
+                           void* context) {
+    FILE* file = fopen(MOUNTER_HIDDEN_LIST_PATH, mode);
+    if (!file) {
+        return errno == ENOENT;
+    }
+    bool ok = true;
+    for (bool first_line = true; ok; first_line = false) {
+        char line[NRO_TITLE_PATH_MAX];
+        size_t length = 0;
+        const long line_offset = ftell(file);
+        const TitleReadResult read =
+            titleFileReadLine(file, line, sizeof(line), &length);
+        if (read == TITLE_READ_EOF) {
+            break;
+        }
+        if (line_offset < 0 || read != TITLE_READ_OK) {
+            ok = false;
+            break;
+        }
+        const char* name = titleHiddenLineName(line, length, first_line);
+        if (name) {
+            ok = visit(file, line_offset + (long)(name - line), name, context);
+        }
+    }
+    return fclose(file) == 0 && ok;
+}
+
+static bool markListed(FILE* file, long offset, const char* name,
+                       void* context) {
+    (void)file;
+    (void)offset;
+    Catalog* catalog = context;
+    for (size_t i = 0; i < catalog->count; i++) {
+        Tile* tile = &catalog->tiles[i];
+        tile->hidden = tile->hidden || sameFileName(tile, name);
+    }
+    return true;
+}
+
+static bool readHidden(Catalog* catalog) {
+    for (size_t i = 0; i < catalog->count; i++) {
+        catalog->tiles[i].hidden = false;
+    }
+    const bool markers_ok = readMarkers(catalog);
+    return readHiddenList("rb", markListed, catalog) && markers_ok;
+}
+
+/* Changing the hidden state */
+
+static bool writeMarker(const Tile* tile) {
+    if (mkdir(MOUNTER_HIDDEN_DIR, 0777) != 0 && errno != EEXIST) {
+        return false;
+    }
+    char id[17];
+    char path[NRO_TITLE_FS_PATH_MAX];
+    titleIdFormat(tile->title_id, id);
+    if (!markerPath(path, id)) {
+        return false;
+    }
+    FILE* file = fopen(path, "wb");
+    if (!file) {
+        return false;
+    }
+    /* Only the name of the marker counts. The path tells a person who opens
+     * the file which app it hides. */
+    const bool written = fprintf(file, "%s\n", tile->path) > 0;
+    return fclose(file) == 0 && written;
+}
+
+/* Finds one marker that hides the tile. *out_path is empty without one. */
+static bool findMarker(const Tile* tile, char out_path[NRO_TITLE_FS_PATH_MAX]) {
+    out_path[0] = '\0';
+    DIR* dir = opendir(MOUNTER_HIDDEN_DIR);
+    if (!dir) {
+        return errno == ENOENT;
+    }
+    bool ok = true;
+    for (;;) {
+        errno = 0;
+        const struct dirent* item = readdir(dir);
+        if (!item) {
+            ok = errno == 0;
+            break;
+        }
+        if (markerMatches(tile, item->d_name)) {
+            ok = markerPath(out_path, item->d_name);
+            break;
+        }
+    }
+    closedir(dir);
+    return ok;
+}
+
+static bool deleteMarkers(const Tile* tile) {
+    char path[NRO_TITLE_FS_PATH_MAX];
+    /* Search again after each deletion instead of deleting files from a
+     * folder that is being listed. */
+    while (findMarker(tile, path)) {
+        if (path[0] == '\0') {
+            return true;
+        }
+        if (unlink(path) != 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Overwrites the name with spaces: the plugin ignores blank lines, and it may
+ * read hidden.txt at any moment, so the file must never be missing or
+ * shortened. */
+static bool blankListed(FILE* file, long offset, const char* name,
+                        void* context) {
+    if (!sameFileName(context, name)) {
+        return true;
+    }
+    const long next_line = ftell(file);
+    if (next_line < 0 || fseek(file, offset, SEEK_SET) != 0) {
+        return false;
+    }
+    for (size_t i = strlen(name); i > 0; i--) {
+        if (fputc(' ', file) == EOF) {
+            return false;
+        }
+    }
+    return fseek(file, next_line, SEEK_SET) == 0;
+}
+
+static bool showTile(const Catalog* catalog, Tile* tile) {
+    /* A file name can hide several tiles. Give the others their own marker
+     * before removing that name. */
+    for (size_t i = 0; i < catalog->count; i++) {
+        const Tile* other = &catalog->tiles[i];
+        if (other != tile && other->hidden &&
+            sameFileName(other, baseName(tile->path)) && !writeMarker(other)) {
+            return false;
+        }
+    }
+    return readHiddenList("r+b", blankListed, tile) && deleteMarkers(tile);
+}
+
+bool catalogSetHidden(Catalog* catalog, size_t index, bool hidden) {
+    if (index >= catalog->count) {
+        return false;
+    }
+    /* The plugin or the user may have changed the files since the last read. */
+    bool ok = readHidden(catalog);
+    Tile* tile = &catalog->tiles[index];
+    if (ok && tile->hidden != hidden) {
+        ok = hidden ? writeMarker(tile) : showTile(catalog, tile);
+        ok = commitSd() && ok;
+    }
+    return readHidden(catalog) && ok && tile->hidden == hidden;
+}
+
+/* Listing the tiles */
+
+static bool canBeTile(const char* path) {
+    char fs_path[NRO_TITLE_FS_PATH_MAX];
+    struct stat info;
+    if (!titlePathToFs(path, fs_path, sizeof(fs_path)) ||
+        stat(fs_path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        return false;
+    }
+    /* ids.txt also lists the system modules the scan found in /switch. */
+    return titlePathIsNro(path) ||
+           nsoClassifyFile(fs_path) == NSO_KIND_APPLICATION;
+}
+
+static int compareNames(const void* left, const void* right) {
+    const Tile* a = left;
+    const Tile* b = right;
+    const int order = strcasecmp(a->name, b->name);
+    return order != 0 ? order : strcasecmp(a->path, b->path);
+}
+
+static void addTile(Catalog* catalog, const TitleIdRecord* record) {
+    Tile* tile = &catalog->tiles[catalog->count++];
+    tile->title_id = record->title_id;
+    tile->hidden = false;
+    memcpy(tile->path, record->path, sizeof(tile->path));
+    memcpy(tile->name, record->name, sizeof(tile->name));
+    if (tile->name[0] == '\0') {
+        (void)titlePathNsoName(tile->path, tile->name);
+    }
+}
+
+bool catalogLoad(Catalog* catalog, const char* own_path) {
+    catalog->count = 0;
+    FILE* file = fopen(MOUNTER_IDS_PATH, "rb");
+    if (!file && errno == ENOENT) {
+        /* The plugin was interrupted while replacing ids.txt. */
+        file = fopen(MOUNTER_IDS_TMP_PATH, "rb");
+    }
+    if (!file) {
+        return false;
+    }
+    /* own_path starts with the device name, "sdmc:" on the console. */
+    const char* own_sd_path = own_path ? strchr(own_path, '/') : NULL;
+    TitleReadResult read = TITLE_READ_OK;
+    while (catalog->count < MOUNTER_TITLE_ID_COUNT) {
+        static char line[NRO_TITLE_LINE_MAX];
+        static TitleIdRecord record;
+        size_t length = 0;
+        read = titleFileReadLine(file, line, sizeof(line), &length);
+        if (read == TITLE_READ_EOF || read == TITLE_READ_ERROR) {
+            break;
+        }
+        if (read == TITLE_READ_OK &&
+            titleIdRecordParseLine(line, length, &record) == TITLE_ID_LINE_OK &&
+            !titlePathEquals(record.path, own_sd_path) &&
+            canBeTile(record.path)) {
+            addTile(catalog, &record);
+        }
+    }
+    (void)fclose(file);
+    qsort(catalog->tiles, catalog->count, sizeof(catalog->tiles[0]),
+          compareNames);
+    return readHidden(catalog) && read != TITLE_READ_ERROR;
+}

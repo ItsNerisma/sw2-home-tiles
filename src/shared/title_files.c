@@ -59,6 +59,25 @@ TitleReadResult titleFileReadLine(FILE* file, char* out, size_t cap,
     return TITLE_READ_OK;
 }
 
+char* titleHiddenLineName(char* line, size_t length, bool first_line) {
+    char* start = line;
+    char* end = line + length;
+    if (first_line && length >= 3u && memcmp(line, "\xef\xbb\xbf", 3u) == 0) {
+        start += 3;
+    }
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    if (*start == '\0' || *start == '#') {
+        return NULL;
+    }
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+        end--;
+    }
+    *end = '\0';
+    return start;
+}
+
 static bool hasExtension(const char* path, const char* ext) {
     if (!path) {
         return false;

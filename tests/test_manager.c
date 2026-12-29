@@ -1,0 +1,160 @@
+#define _DEFAULT_SOURCE
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "manager/catalog.h"
+
+#define CONFIG "." MOUNTER_CONFIG_PATH
+
+static Catalog g_catalog;
+
+static void writeText(const char* path, const char* text) {
+    FILE* file = fopen(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void expectText(const char* path, const char* expected) {
+    char text[512] = {0};
+    FILE* file = fopen(path, "rb");
+    assert(file);
+    const size_t length = fread(text, 1, sizeof(text) - 1, file);
+    assert(fclose(file) == 0);
+    assert(length == strlen(expected) && strcmp(text, expected) == 0);
+}
+
+static size_t indexOf(const char* path) {
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        if (strcmp(g_catalog.tiles[i].path, path) == 0) {
+            return i;
+        }
+    }
+    assert(!"tile not listed");
+    return 0;
+}
+
+static bool isHidden(const char* path) {
+    return g_catalog.tiles[indexOf(path)].hidden;
+}
+
+static bool setHidden(const char* path, bool hidden) {
+    return catalogSetHidden(&g_catalog, indexOf(path), hidden);
+}
+
+static void testList(void) {
+    assert(!catalogLoad(&g_catalog, NULL) && g_catalog.count == 0);
+
+    writeText(MOUNTER_IDS_PATH,
+              "# comment\n"
+              "0400f00000000000\t/switch/zed.nro\tZed\tMe\n"
+              "0400f00000002000\t/switch/a/app.nro\tapp one\t\n"
+              "0400f00000004000\t/switch/b/app.nro\tApp Two\t\n"
+              "0400f00000006000\t/switch/gone.nro\tGone\t\n"
+              "0400f00000008000\t/switch/own.nro\tManager\t\n"
+              "not a record\n"
+              "0400f0000000a000\t/switch/noname.nro\t\t\n"
+              "0400f0000000c000\t/switch/module.nso\tmodule\t\n");
+    writeText("switch/zed.nro", "x");
+    writeText("switch/a/app.nro", "x");
+    writeText("switch/b/app.nro", "x");
+    writeText("switch/own.nro", "x");
+    writeText("switch/noname.nro", "x");
+    writeText("switch/module.nso", "not an application");
+    assert(catalogLoad(&g_catalog, "sdmc:/switch/OWN.nro"));
+    assert(g_catalog.count == 4);
+    assert(strcmp(g_catalog.tiles[0].name, "app one") == 0);
+    assert(strcmp(g_catalog.tiles[1].name, "App Two") == 0);
+    assert(strcmp(g_catalog.tiles[2].name, "noname") == 0);
+    assert(strcmp(g_catalog.tiles[3].name, "Zed") == 0);
+    printf("[PASS] list: names, missing files, own tile, system modules\n");
+}
+
+static void testMarker(void) {
+    const char* marker = MOUNTER_HIDDEN_DIR "/0400f00000000000";
+    assert(setHidden("/switch/zed.nro", true));
+    assert(isHidden("/switch/zed.nro"));
+    expectText(marker, "/switch/zed.nro\n");
+    assert(!isHidden("/switch/a/app.nro"));
+
+    assert(setHidden("/switch/zed.nro", false));
+    assert(!isHidden("/switch/zed.nro") && access(marker, F_OK) != 0);
+
+    /* The plugin writes the same marker when a tile is deleted from HOME,
+     * possibly after the app read the state. */
+    writeText(marker, "/switch/zed.nro\n");
+    assert(setHidden("/switch/zed.nro", false));
+    assert(access(marker, F_OK) != 0);
+    printf("[PASS] hide and show with a marker\n");
+}
+
+static void testHiddenList(void) {
+    writeText(MOUNTER_HIDDEN_LIST_PATH,
+              "\xef\xbb\xbfZED.nro\r\n# zed.nro\n\n  zed.nro \nother.nro");
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(isHidden("/switch/zed.nro"));
+    assert(setHidden("/switch/zed.nro", false));
+    expectText(MOUNTER_HIDDEN_LIST_PATH,
+               "\xef\xbb\xbf       \r\n# zed.nro\n\n          \nother.nro");
+    assert(catalogLoad(&g_catalog, NULL) && !isHidden("/switch/zed.nro"));
+    printf("[PASS] show a tile listed in hidden.txt\n");
+}
+
+static void testSharedName(void) {
+    writeText(MOUNTER_HIDDEN_LIST_PATH, "app.nro\n");
+    writeText(MOUNTER_HIDDEN_DIR "/APP.NRO", "");
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(isHidden("/switch/a/app.nro") && isHidden("/switch/b/app.nro"));
+
+    assert(setHidden("/switch/a/app.nro", false));
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(!isHidden("/switch/a/app.nro") && isHidden("/switch/b/app.nro"));
+    assert(setHidden("/switch/b/app.nro", false));
+    assert(!isHidden("/switch/a/app.nro") && !isHidden("/switch/b/app.nro"));
+    printf("[PASS] apps with the same file name stay independent\n");
+}
+
+static void testFailures(void) {
+    /* A file in place of the folder blocks every marker. */
+    assert(rmdir(MOUNTER_HIDDEN_DIR) == 0);
+    writeText(MOUNTER_HIDDEN_DIR, "");
+    assert(!setHidden("/switch/zed.nro", true));
+    assert(!isHidden("/switch/zed.nro"));
+    assert(unlink(MOUNTER_HIDDEN_DIR) == 0);
+
+    /* The folder is created when it does not exist. */
+    assert(setHidden("/switch/zed.nro", true));
+    assert(setHidden("/switch/zed.nro", false));
+
+    /* The plugin ignores the whole hidden state in this case. */
+    char line[NRO_TITLE_PATH_MAX + 2];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    writeText(MOUNTER_HIDDEN_LIST_PATH, line);
+    assert(!setHidden("/switch/zed.nro", true));
+    assert(unlink(MOUNTER_HIDDEN_LIST_PATH) == 0);
+    assert(!catalogSetHidden(&g_catalog, g_catalog.count, true));
+
+    assert(rename(MOUNTER_IDS_PATH, MOUNTER_IDS_TMP_PATH) == 0);
+    assert(catalogLoad(&g_catalog, NULL) && g_catalog.count == 5);
+    printf("[PASS] SD card failures\n");
+}
+
+int main(void) {
+    char root[] = "/tmp/home-tiles-manager.XXXXXX";
+    assert(mkdtemp(root) && chdir(root) == 0);
+    const char* folders[] = {"switch", "switch/a", "switch/b",
+                             "." MOUNTER_HOME_PATH, CONFIG};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        assert(mkdir(folders[i], 0700) == 0);
+    }
+    testList();
+    testMarker();
+    testHiddenList();
+    testSharedName();
+    testFailures();
+    return 0;
+}

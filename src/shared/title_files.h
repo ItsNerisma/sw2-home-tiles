@@ -65,6 +65,10 @@ typedef enum {
 TitleReadResult titleFileReadLine(FILE* file, char* out, size_t cap,
                                   size_t* out_len);
 
+/* Returns the file name listed on one line of hidden.txt, trimmed in place, or
+ * NULL for a blank line or a comment. The first line may start with a BOM. */
+char* titleHiddenLineName(char* line, size_t length, bool first_line);
+
 /* Parses `<16 hex>\t<path>\t<name>\t<author>` (three tabs exactly). */
 TitleIdLineResult titleIdRecordParseLine(const char* line, size_t length,
                                          TitleIdRecord* out);
