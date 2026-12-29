@@ -10,7 +10,7 @@
 
 </div>
 
-The kaiHEN plugin watches the `switch` folder on your SD card. Each supported app gets its own HOME tile. Select it to launch the app, like WebFile Manager below. The optional **Home Tiles** app, next to it, chooses which tiles appear.
+The kaiHEN plugin watches the `switch` folder on your SD card. Each supported app gets its own HOME tile. Select it to launch the app, like WebFile Manager below. The optional companion NRO, **Home Tiles**, lets you hide or show them.
 
 ![Switch 2 HOME Menu with the tiles of two homebrew, WebFile Manager and Home Tiles](docs/home-menu.jpg)
 
@@ -25,7 +25,7 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) build on the con
 2. Put the plugin `sw2-home-tiles.nso` in `/kaihen/plugins/sw2-home-tiles/` on the SD card.
 3. If you use the optional hbmenu proxy, also put the launcher `sw2-tile-launcher.nro` in `/kaihen/plugins/sw2-home-tiles/`. It is a helper for that proxy, not a homebrew to mount.
 4. Put the homebrew NRO and NSO files you want as tiles in `/switch` or one folder below it. The plugin does not scan `/kaihen`.
-5. Optional: to choose which tiles appear, put `sw2-tile-manager.nro` in `/switch/sw2-home-tiles/`. It gets its own tile, named **Home Tiles**.
+5. Optional: put the companion `sw2-tile-manager.nro` in `/switch/sw2-home-tiles/` to hide or show tiles from the console.
 6. Back up `/switch/sw2-home-tiles/config/ids.txt` if it already exists.
 7. Restart the console.
 
@@ -45,26 +45,14 @@ The plugin scans at startup and every five seconds after that. It waits for two 
 | Launch an app | Select its tile on HOME. Keep the NRO on the SD card. |
 | Update an app | Close it, then replace the file at the same path. |
 | Remove a tile | Close the app and move its file outside `/switch`. Move it back to restore the tile. |
-| Hide a tile without moving the app | Open **Home Tiles**, select the app and press A. Press A again to show it. You can also delete the tile from the HOME Menu. |
+| Hide a tile without moving the app | Select it in the companion NRO and press A, or delete the tile from the HOME Menu. |
+| Show a hidden tile | Select it in the companion NRO and press A. |
 
-### Choose which tiles appear
+HOME follows within about five seconds. After deleting a tile from the HOME Menu, keep the plugin running for that long, otherwise the tile comes back at the next start.
 
-**Home Tiles** lists your homebrew with their icons, and dims the hidden ones. The HOME Menu follows within about five seconds while the plugin is running, or the next time it starts.
+Without the companion, delete the tile's file in `/switch/sw2-home-tiles/config/hidden/` to show it again. Each file contains the path of the app it hides. This is also how to get the companion's own tile back. `hidden.txt` is no longer needed, but still works.
 
-A tile deleted from the HOME Menu, like any other software, also appears there as hidden, so you can bring it back. The app's file stays on the SD card. Keep the plugin running for at least five seconds after deleting a tile, otherwise the tile returns the next time the plugin starts.
-
-The app does not list itself. If you delete its own tile from the HOME Menu, delete its marker as described below to get it back.
-
-<details>
-<summary>Without the app, or if you used <code>hidden.txt</code></summary>
-
-Each hidden tile has a file in `/switch/sw2-home-tiles/config/hidden/`, named after its 16-digit ID in `ids.txt`. Open these files to see which app each one hides, and delete one to bring its tile back.
-
-You no longer need `hidden.txt`. The plugin still reads an existing one, and showing a listed app in **Home Tiles** clears its line. Files in `hidden/` named after a homebrew, such as `Example.nro`, still work too.
-
-</details>
-
-Hiding or removing a tile also deletes the content the plugin installed for it, and showing it again installs that content again. The app's file in `/switch` is never touched. With the hbmenu proxy, the installed content of an NRO stays on the console. Back up `ids.txt` before changing your setup so you keep the link between apps and tiles.
+Hiding a tile never touches the app's file in `/switch`. Back up `ids.txt` before changing your setup so you keep the link between apps and tiles.
 
 A normal console shutdown removes the tiles the plugin added. The installed content stays on the console, and the tiles return the next time the plugin starts.
 
@@ -80,7 +68,7 @@ A normal console shutdown removes the tiles the plugin added. The installed cont
 
 ## Development
 
-The release ships the kaiHEN plugin, its launcher and the Home Tiles app. The legacy CivSwitchNativeLoader mounter remains the default `make` target. To build any of them, install devkitPro with devkitA64 and libounce, and check out [sw2-log-lib](https://github.com/ItsNerisma/sw2-log-lib) next to this repository.
+The release ships the kaiHEN plugin, its launcher and the companion NRO. The legacy CivSwitchNativeLoader mounter remains the default `make` target. To build any of them, install devkitPro with devkitA64 and libounce, and check out [sw2-log-lib](https://github.com/ItsNerisma/sw2-log-lib) next to this repository.
 
 ```sh
 make check test
@@ -99,7 +87,7 @@ make manager
 ## Credits
 
 - [sw2-nro-forwarder](https://github.com/ImDella/sw2-nro-forwarder) (GPL-2.0): Switch 2 file formats and NPDM handling.
-- [stb](https://github.com/nothings/stb) (public domain or MIT): fonts and icons in the Home Tiles app.
+- [stb](https://github.com/nothings/stb) (public domain or MIT): fonts and icons in the companion NRO.
 
 ## License
 
