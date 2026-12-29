@@ -536,9 +536,11 @@ static int launchSysModule(const char* path) {
     return result;
 }
 
+static void cleanupOwnSaveData(Handle fs_root, u64 program_id);
+
 /* Runs the NRO path, and follows envSetNextLoad paths in this process like
  * hbloader does. The returned value is the last NRO's result. */
-static int runNro(const char* initial_path) {
+static int runNro(const char* initial_path, u64 program_id) {
     char target_path[NRO_TITLE_FS_PATH_MAX];
     if (snprintf(target_path, sizeof(target_path), "%s", initial_path) >=
         (int)sizeof(target_path)) {
@@ -552,6 +554,7 @@ static int runNro(const char* initial_path) {
     bool ldr_ready = false;
     bool hen_checked = false;
     bool hen_ready = false;
+    bool save_cleaned = false;
     Service hen = {0};
     Handle fs_root = INVALID_HANDLE;
     Handle process_handle = INVALID_HANDLE;
@@ -649,6 +652,14 @@ static int runNro(const char* initial_path) {
             } else {
                 logLine("nro-host: HEN session unavailable rc=0x%x",
                         (u32)rc);
+            }
+        }
+        if (!save_cleaned) {
+            save_cleaned = true;
+            if (fs_root != INVALID_HANDLE) {
+                cleanupOwnSaveData(fs_root, program_id);
+            } else {
+                logLine("nro-host: save cleanup skipped: HEN FS root unavailable");
             }
         }
         u64 mapped = 0;
@@ -892,6 +903,173 @@ static int runNro(const char* initial_path) {
     }
 }
 
+/* The Home Tile NACP declares a 1 MiB user save and a 1 MiB journal, which
+ * gives a raw save image of 0x254000 bytes. The system creates this empty
+ * Account save when the tile is launched; writing files does not change the
+ * raw image size unless the NRO explicitly extends the save. */
+#define NRO_HOST_SAVE_IMAGE_BYTES 0x254000ull
+/* FS result returned when the automatically created save has no filesystem
+ * yet (seen through the save API and the WebFile Manager on firmware 23.0.1). */
+#define NRO_HOST_SAVE_UNINITIALIZED_VALUE 0x21a202u
+
+/* HEN's fsp-srv root carries the FS identity allowed to enumerate and delete
+ * saves; the donor's plain fsp-srv session lacks that permission. Dispatch the
+ * root commands on a borrowed handle instead of changing libnx's global FS
+ * session, which also serves the log and SD mount. */
+static Result fsRootOpenSaveInfoReader(Service* root,
+                                       FsSaveDataInfoReader* out, u8 space,
+                                       const FsSaveDataFilter* filter) {
+    const struct {
+        u8 save_data_space_id;
+        u8 pad[7];
+        FsSaveDataFilter filter;
+    } in = { space, {0}, *filter };
+    return serviceDispatchIn(root, 68, in,
+        .out_num_objects = 1,
+        .out_objects = &out->s);
+}
+
+static Result fsRootOpenReadOnlySaveData(Service* root, FsFileSystem* out,
+                                         u8 space,
+                                         const FsSaveDataAttribute* attr) {
+    const struct {
+        u8 save_data_space_id;
+        u8 pad[7];
+        FsSaveDataAttribute attr;
+    } in = { space, {0}, *attr };
+    return serviceDispatchIn(root, 53, in,
+        .out_num_objects = 1,
+        .out_objects = &out->s);
+}
+
+static Result fsRootDeleteSaveData(Service* root, u8 space, u64 save_id) {
+    const struct {
+        u8 save_data_space_id;
+        u64 save_id;
+    } in = { space, save_id };
+    return serviceDispatchIn(root, 25, in);
+}
+
+static bool ownSaveIsEmpty(Service* fs_root, const FsSaveDataInfo* info,
+                           Result* open_rc) {
+    FsSaveDataAttribute attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.application_id = info->application_id;
+    attr.uid = info->uid;
+    attr.save_data_type = FsSaveDataType_Account;
+    attr.save_data_rank = info->save_data_rank;
+    attr.save_data_index = info->save_data_index;
+
+    FsFileSystem save_fs;
+    *open_rc = fsRootOpenReadOnlySaveData(
+        fs_root, &save_fs, info->save_data_space_id, &attr);
+    if (R_FAILED(*open_rc)) {
+        return R_VALUE((u32)*open_rc) ==
+               NRO_HOST_SAVE_UNINITIALIZED_VALUE;
+    }
+
+    FsDir dir;
+    Result rc = fsFsOpenDirectory(&save_fs, "/",
+                                  FsDirOpenMode_ReadDirs |
+                                      FsDirOpenMode_ReadFiles |
+                                      FsDirOpenMode_NoFileSize,
+                                  &dir);
+    if (R_FAILED(rc)) {
+        fsFsClose(&save_fs);
+        *open_rc = rc;
+        return false;
+    }
+    FsDirectoryEntry entry;
+    s64 count = 0;
+    rc = fsDirRead(&dir, &count, 1u, &entry);
+    fsDirClose(&dir);
+    fsFsClose(&save_fs);
+    if (R_FAILED(rc)) {
+        *open_rc = rc;
+        return false;
+    }
+    return count == 0;
+}
+
+/* Removes only the empty Account save that launching this Home Tile created.
+ * The filters keep other users, types and especially every other title out of
+ * reach; a save containing files or with another raw size is kept. */
+static void cleanupOwnSaveData(Handle fs_root, u64 program_id) {
+    Service root;
+    serviceCreate(&root, fs_root);
+    root.own_handle = false;
+
+    FsSaveDataFilter filter;
+    memset(&filter, 0, sizeof(filter));
+    filter.filter_by_application_id = true;
+    filter.filter_by_save_data_type = true;
+    filter.save_data_rank = FsSaveDataRank_Primary;
+    filter.attr.application_id = program_id;
+    filter.attr.save_data_type = FsSaveDataType_Account;
+
+    FsSaveDataInfoReader reader;
+    Result rc = fsRootOpenSaveInfoReader(
+        &root, &reader, FsSaveDataSpaceId_User, &filter);
+    if (R_FAILED(rc)) {
+        logLine("nro-host: save cleanup reader failed rc=0x%x", (u32)rc);
+        return;
+    }
+
+    unsigned scanned = 0;
+    unsigned deleted = 0;
+    unsigned kept = 0;
+    for (;;) {
+        FsSaveDataInfo batch[8];
+        s64 got = 0;
+        rc = fsSaveDataInfoReaderRead(&reader, batch, 8u, &got);
+        if (R_FAILED(rc)) {
+            logLine("nro-host: save cleanup read failed rc=0x%x", (u32)rc);
+            break;
+        }
+        if (got <= 0) {
+            break;
+        }
+        for (s64 i = 0; i < got; i++) {
+            const FsSaveDataInfo* info = &batch[i];
+            if (info->application_id != program_id ||
+                info->save_data_space_id != FsSaveDataSpaceId_User ||
+                info->save_data_type != FsSaveDataType_Account ||
+                info->save_data_rank != FsSaveDataRank_Primary ||
+                info->system_save_data_id != 0u ||
+                (info->uid.uid[0] == 0 && info->uid.uid[1] == 0)) {
+                continue;
+            }
+            scanned++;
+            Result open_rc = 0;
+            const bool empty = ownSaveIsEmpty(&root, info, &open_rc);
+            const bool initial_size =
+                (u64)info->size == NRO_HOST_SAVE_IMAGE_BYTES;
+            logLine("nro-host: save id=0x%llx size=%llu initial=%u empty=%u "
+                    "open=0x%x",
+                    (unsigned long long)info->save_data_id,
+                    (unsigned long long)info->size, initial_size ? 1u : 0u,
+                    empty ? 1u : 0u, (u32)open_rc);
+            if (!initial_size || !empty) {
+                kept++;
+                continue;
+            }
+            const Result del_rc = fsRootDeleteSaveData(
+                &root, info->save_data_space_id, info->save_data_id);
+            if (R_SUCCEEDED(del_rc)) {
+                deleted++;
+            } else {
+                kept++;
+                logLine("nro-host: save delete 0x%llx failed rc=0x%x",
+                        (unsigned long long)info->save_data_id,
+                        (u32)del_rc);
+            }
+        }
+    }
+    fsSaveDataInfoReaderClose(&reader);
+    logLine("nro-host: own saves scanned=%u deleted=%u kept=%u", scanned,
+            deleted, kept);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     // Share the mounter's log directory without appending to the same file.
@@ -971,5 +1149,5 @@ int main(void) {
     if (titlePathIsNso(path)) {
         return launchSysModule(path);
     }
-    return runNro(path);
+    return runNro(path, program_id);
 }
