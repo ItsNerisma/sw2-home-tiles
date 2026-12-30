@@ -120,6 +120,7 @@ To publish a release, set `VERSION` in the `Makefile`, build, and attach `sw2-ho
 ### Credits
 
 - [sw2-nro-forwarder](https://github.com/ImDella/sw2-nro-forwarder) (GPL-2.0): Switch 2 file formats and NPDM handling.
+- [switch-tools](https://github.com/TooTallNate/switch-tools) by TooTallNate (MIT): the [NACP field](https://github.com/TooTallNate/switch-tools/blob/66f3c95b87a099287d51dd711e4e596e9fe92ef1/packages/nacp/src/index.ts#L119) that skips user selection.
 - [stb](https://github.com/nothings/stb) (public domain or MIT): fonts and icons in the companion NRO.
 
 ---
