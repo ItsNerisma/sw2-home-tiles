@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     assert(out && chdir(argv[1]) == 0);
     (void)catalogLoad(&catalog, NULL);
 
-    Ui ui = {.catalog = &catalog};
+    Ui ui = {.catalog = &catalog, .version = "v0.5.0"};
     const char* mode = getenv("PREVIEW_MODE");
     for (int i = atoi(argv[3]); i > 0; i--) {
         /* As a user would: along the row, then down and back to its start. */
@@ -51,6 +51,10 @@ int main(int argc, char** argv) {
         uiMoveGrabbed(&ui, &catalog, 1, 0);
     }
     ui.confirming_delete = mode && strcmp(mode, "delete") == 0;
+    ui.update_tag = mode && strncmp(mode, "update", 6) == 0 ? "v0.6.0" : NULL;
+    ui.message = getenv("PREVIEW_MESSAGE");
+    ui.busy = mode && strcmp(mode, "update-busy") == 0 ? "Installing v0.6.0"
+                                                      : NULL;
     uiDraw(&ui, pixels, UI_WIDTH_PX);
     fprintf(out, "P6 %d %d 255\n", UI_WIDTH_PX, UI_HEIGHT_PX);
     for (size_t i = 0; i < UI_WIDTH_PX * UI_HEIGHT_PX; i++) {

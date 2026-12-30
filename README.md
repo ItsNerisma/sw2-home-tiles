@@ -6,11 +6,11 @@
 
 **Launch Switch 2 homebrew directly from the HOME Menu.**
 
-[Install](#install) · [Everyday use](#everyday-use) · [Tile order](#tile-order) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Install](#install) · [Everyday use](#everyday-use) · [Tile order](#tile-order) · [Updates](#updates) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 </div>
 
-This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile. Use the optional companion to hide, show or reorder tiles, or to delete an app.
+This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile. Use the optional companion to hide, show or reorder tiles, delete an app, or [update Home Tiles](#updates) without leaving the console.
 
 ![Switch 2 HOME Menu with the tiles of two homebrew, WebFile Manager and Home Tiles](docs/home-menu.jpg)
 
@@ -33,6 +33,8 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
 2. Put your homebrew in `/switch` or one folder below it.
 3. Restart the console.
 
+With the companion installed, you only do this once: later versions are [installed from the app](#updates).
+
 ---
 
 ### Everyday use
@@ -45,6 +47,7 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
 | Show a hidden tile | Press A on it in the companion. |
 | Remove a tile | Close the app and move its file out of `/switch`. |
 | Delete an app | Press + on it in the companion, then A to confirm. |
+| Update Home Tiles | Press R in the companion when it offers a newer version. |
 
 HOME updates within a few seconds. Hiding a tile never deletes the app's file. Deleting an app removes its file for good but keeps the other files in its folder, such as saves and settings; a folder left empty is removed. Without the companion, remove the tile's marker from `/switch/sw2-home-tiles/config/hidden/` to show it again. Older `hidden.txt` lists still work.
 
@@ -66,6 +69,19 @@ The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. Ne
 
 ---
 
+### Updates
+
+You can update Home Tiles from the companion, with the console online:
+
+1. Open **Home Tiles**. The top right corner shows the installed version, and the newer one when there is one.
+2. Press **R**. The companion downloads the new files from the [latest release](https://github.com/ItsNerisma/sw2-home-tiles/releases/latest), checks their SHA-256, replaces the plugin and itself, restarts the plugin and reopens.
+
+Nothing is replaced if a download fails. The previous plugin stays next to the new one as `sw2-home-tiles.nso.bak`, and is put back if the new one does not start. If a later crash leaves you without tiles, rename it to `sw2-home-tiles.nso` yourself.
+
+Version 0.4.0 and older cannot do this: [copy the new files](#install) by hand once.
+
+---
+
 ### Troubleshooting
 
 **An app is missing.** Its file must be at most one folder below `/switch`. System modules are not supported.
@@ -76,7 +92,9 @@ The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. Ne
 
 **A deleted tile came back.** Keep the plugin running for at least five seconds after deleting it.
 
-**Updating the plugin?** Close the running app first, and back up `/switch/sw2-home-tiles/config/ids.txt`, which links apps to their tiles.
+**Tiles do not come back or do not start after an update?** Restart the console.
+
+**Updating by hand?** Close the running app first, and back up `/switch/sw2-home-tiles/config/ids.txt`, which links apps to their tiles.
 
 **Reporting a problem?** Include the firmware and kaiHEN versions, the file type and what happened. Do not upload raw logs or the contents of `config/`: they can contain private keys and license data.
 
@@ -94,6 +112,8 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 | `make check test` | Syntax checks and host tests, which cannot verify HOME behavior on hardware |
 
 `make kaihen` downloads a pinned [okaihen](https://github.com/HerXayah/okaihen/tree/f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb) library.
+
+To publish a release, set `VERSION` in the `Makefile`, build, and attach `sw2-home-tiles.nso` and `sw2-tile-manager.nro` to the tag `v<VERSION>`. Companions with a lower version offer to install it. Keep both file names: the companion looks for them.
 
 ---
 

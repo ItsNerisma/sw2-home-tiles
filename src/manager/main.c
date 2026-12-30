@@ -1,16 +1,25 @@
-/* This file only connects the app to the console:
- * see catalog.c for the files the plugin reads, and ui.c for the screen. */
+/* This file only connects the app to the console: see catalog.c for the files
+ * the plugin reads, ui.c for the screen and update.c for new releases. */
 #include <stdio.h>
+#include <string.h>
 #include <switch.h>
 
 #include "manager/catalog.h"
+#include "manager/https.h"
 #include "manager/icons.h"
+#include "manager/plugin_restart.h"
 #include "manager/ui.h"
+#include "manager/update.h"
+#include "manager/updater.h"
 #include "notify.h"
 
 #define FRAME_NS 16666667ll
 #define REPEAT_DELAY_FRAMES 20
 #define REPEAT_INTERVAL_FRAMES 6
+#define PLUGIN_PATH \
+    MOUNTER_SD_PREFIX "/kaihen/plugins/" PLUGIN_NAME "/" PLUGIN_NAME ".nso"
+/* Passed to the app that replaces this one. */
+#define UPDATED_ARGUMENT "updated"
 
 typedef struct {
     Ui ui;
@@ -18,6 +27,9 @@ typedef struct {
     PadRepeater repeater;
     NotifyId card;
     char message[NRO_TITLE_NAME_MAX + 64];
+    const char* own_path;  /* This app's NRO, or NULL. */
+    const Release* update; /* A newer release, or NULL. */
+    bool relaunch;         /* The new app starts when this one exits. */
 } App;
 
 static Catalog g_catalog;
@@ -100,6 +112,92 @@ static void deleteSelected(App* app) {
     }
 }
 
+static bool draw(App* app, Framebuffer* framebuffer) {
+    u32 stride_bytes = 0;
+    u32* pixels = framebufferBegin(framebuffer, &stride_bytes);
+    if (!pixels) {
+        return false;
+    }
+    uiDraw(&app->ui, pixels, stride_bytes / sizeof(*pixels));
+    framebufferEnd(framebuffer);
+    return true;
+}
+
+static void showProgress(void* context, uint64_t done, uint64_t total) {
+    App* app = context;
+    const Notification notification = {
+        .title = "Updating Home Tiles",
+        .text = done < total ? "Downloading..." : "Installing...",
+        .type = NotifyType_Info,
+        /* The plugin restart that follows the download takes a while. */
+        .duration_ms = 10000,
+        .progress = done,
+        .progress_total = total,
+        .ignore_touch = true};
+    if (app->card == 0 || !notifyUpdate(app->card, &notification)) {
+        app->card = notifyShow(&notification);
+    }
+}
+
+/* Returns once the update is installed or has failed. The screen keeps the
+ * same picture meanwhile. */
+static void installUpdate(App* app, Framebuffer* framebuffer) {
+    static char busy[RELEASE_TAG_MAX + 16];
+    (void)snprintf(busy, sizeof(busy), "Installing %s", app->update->tag);
+    app->ui.busy = busy;
+    app->ui.message = NULL;
+    (void)draw(app, framebuffer);
+
+    const UpdatePaths paths = {PLUGIN_PATH, app->own_path};
+    const UpdateConsole console = {httpsGet, pluginRestart, showProgress, app};
+    UpdateResult result;
+    static char error[192];
+    const bool ok = updateInstall(app->update, &paths, &console, &result,
+                                  error, sizeof(error));
+    app->ui.busy = NULL;
+    if (!ok) {
+        announce(app, "Update failed", error, NotifyType_Error);
+        return;
+    }
+    app->update = NULL;
+    app->ui.update_tag = NULL;
+    if (result.companion_replaced && envHasNextLoad()) {
+        static char arguments[NRO_TITLE_FS_PATH_MAX + 16];
+        (void)snprintf(arguments, sizeof(arguments), "\"%s\" %s",
+                       app->own_path, UPDATED_ARGUMENT);
+        app->relaunch = R_SUCCEEDED(envSetNextLoad(app->own_path, arguments));
+        if (app->relaunch) {
+            return;
+        }
+    }
+    const char* outcome = result.companion_replaced ? "Open it again to use it."
+                          : result.plugin_replaced ? "The plugin was updated."
+                                                   : "No file had changed.";
+    announce(app, "Home Tiles updated", outcome, NotifyType_Success);
+}
+
+/* True when the update check just finished and the screen must change. */
+static bool pollUpdate(App* app) {
+    const Release* newer = NULL;
+    const char* error = NULL;
+    if (!updaterPoll(&newer, &error)) {
+        return false;
+    }
+    if (newer) {
+        static char text[RELEASE_TAG_MAX + 32];
+        (void)snprintf(text, sizeof(text), "Press R to install %s.",
+                       newer->tag);
+        app->update = newer;
+        app->ui.update_tag = newer->tag;
+        announce(app, "Update available", text, NotifyType_Info);
+    } else if (error && !app->ui.message) {
+        (void)snprintf(app->message, sizeof(app->message),
+                       "Update check failed: %s", error);
+        app->ui.message = app->message;
+    }
+    return true;
+}
+
 static void setOrderOptions(App* app, bool enabled, bool recent_first) {
     if (!catalogSetOrderOptions(&g_catalog, enabled, recent_first)) {
         announce(app, "Setting not saved", "Could not read or write order.txt.",
@@ -128,15 +226,10 @@ static void validateMove(App* app) {
 static void run(App* app, Framebuffer* framebuffer) {
     /* Only draw what changed: the last image stays on the screen. */
     bool changed = true;
-    while (appletMainLoop()) {
-        if (changed) {
-            u32 stride_bytes = 0;
-            u32* pixels = framebufferBegin(framebuffer, &stride_bytes);
-            if (!pixels) {
-                return;
-            }
-            uiDraw(&app->ui, pixels, stride_bytes / sizeof(*pixels));
-            framebufferEnd(framebuffer);
+    while (!app->relaunch && appletMainLoop()) {
+        changed = pollUpdate(app) || changed;
+        if (changed && !draw(app, framebuffer)) {
+            return;
         }
         svcSleepThread(FRAME_NS);
 
@@ -195,6 +288,9 @@ static void run(App* app, Framebuffer* framebuffer) {
             ui->message = NULL;
             uiStartMove(ui);
             changed = true;
+        } else if ((pressed & HidNpadButton_R) && app->update) {
+            installUpdate(app, framebuffer);
+            changed = true;
         } else if (dx || dy) {
             uiMove(ui, dx, dy);
             changed = true;
@@ -230,6 +326,8 @@ int main(int argc, char** argv) {
     padRepeaterInitialize(&app.repeater, REPEAT_DELAY_FRAMES,
                           REPEAT_INTERVAL_FRAMES);
     app.ui.catalog = &g_catalog;
+    app.ui.version = "v" HOME_TILES_VERSION;
+    app.own_path = argc > 0 && titlePathIsNro(argv[0]) ? argv[0] : NULL;
     if (!catalogLoad(&g_catalog, argc > 0 ? argv[0] : NULL) &&
         g_catalog.count > 0) {
         app.ui.message = "Some files or the tile order could not be read.";
@@ -247,7 +345,14 @@ int main(int argc, char** argv) {
             if (notifyInitialize()) {
                 notifyUseNroIcon();
             }
+            if (argc > 1 && strcmp(argv[1], UPDATED_ARGUMENT) == 0) {
+                announce(&app, "Home Tiles updated",
+                         "Version " HOME_TILES_VERSION " is running.",
+                         NotifyType_Success);
+            }
+            (void)updaterStart();
             run(&app, &framebuffer);
+            updaterStop();
             notifyExit();
         }
         framebufferClose(&framebuffer);

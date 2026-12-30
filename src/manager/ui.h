@@ -17,9 +17,12 @@ typedef struct {
     size_t selected;
     size_t first_row;    /* The first of the two rows on screen. */
     const char* message; /* At the bottom of the screen, or NULL. */
+    const char* version; /* Of this build, in the top right corner, or NULL. */
     bool moving;         /* The selected tile is being moved. */
     size_t move_origin;  /* Display slot before the tile was grabbed. */
     bool confirming_delete; /* Asks before deleting the selected app. */
+    const char* update_tag; /* A newer release that R installs, or NULL. */
+    const char* busy;       /* Over the screen while nothing answers, or NULL. */
 } Ui;
 
 /* Adds a font, whose data must stay valid. A character comes from the first

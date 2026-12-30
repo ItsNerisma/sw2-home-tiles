@@ -18,6 +18,9 @@ LIBS := -L$(SDK)/lib -lounce_core
 
 BUILD := build
 APP_NAME := sw2-home-tiles
+# Of the next release, whose tag is v$(VERSION). The companion installs any
+# release with a higher number.
+VERSION := 0.5.0
 include kaihen.mk
 include manager.mk
 NRO_HOST_C_SOURCES := src/nro-host/main.c src/shared/title_files.c

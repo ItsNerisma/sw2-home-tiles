@@ -15,9 +15,16 @@
 /* Layout, in pixels */
 
 #define MARGIN 60
+#define HEADER_MIDDLE 45
 #define HEADER_LINE_TOP 87
+#define NOTE_MIDDLE 628
 #define FOOTER_LINE_TOP 648
 #define FOOTER_MIDDLE 685
+#define SWITCH_WIDTH 44
+#define SHOULDER_WIDTH 38
+#define SHOULDER_HEIGHT 24
+#define SHOULDER_CORNER 6
+#define SHOULDER_OUTER_CORNER 14
 #define COLUMN_COUNT 5
 #define ROW_COUNT 2
 #define GRID_LEFT 100
@@ -32,6 +39,7 @@
 #define DIALOG_WIDTH 820
 #define DIALOG_HEIGHT 270
 #define DIALOG_PADDING 40
+#define BUSY_HEIGHT 150
 
 /* 0xRRGGBB */
 
@@ -215,6 +223,28 @@ static void drawDisc(const Canvas* canvas, int center_x, int center_y,
     }
 }
 
+/* The shape of the R button: low, with a rounder top right corner. A disc
+ * would read as a stick. */
+static void drawShoulder(const Canvas* canvas, int left, int top,
+                         uint32_t rgb) {
+    for (int y = 0; y < SHOULDER_HEIGHT; y++) {
+        for (int x = 0; x < SHOULDER_WIDTH; x++) {
+            const float px = (float)x + 0.5f;
+            const float py = (float)y + 0.5f;
+            const bool right = px > SHOULDER_WIDTH / 2.0f;
+            const bool upper = py < SHOULDER_HEIGHT / 2.0f;
+            const float radius =
+                right && upper ? SHOULDER_OUTER_CORNER : SHOULDER_CORNER;
+            /* How far the pixel is past the center of its corner. */
+            const float dx = radius - (right ? SHOULDER_WIDTH - px : px);
+            const float dy = radius - (upper ? py : SHOULDER_HEIGHT - py);
+            const float distance = hypotf(fmaxf(dx, 0), fmaxf(dy, 0));
+            blend(canvas, left + x, top + y, rgb,
+                  fminf(fmaxf(radius + 0.5f - distance, 0), 1));
+        }
+    }
+}
+
 static void drawFrame(const Canvas* canvas, int left, int top, uint32_t rgb,
                       int thickness) {
     const int inset = FRAME_GAP + thickness;
@@ -366,28 +396,71 @@ static void drawLeft(const Canvas* canvas, const char* text, int left,
 
 /* Screen */
 
-static void drawToggle(const Canvas* canvas, int left, const char* key,
-                       const char* label, bool on, bool available) {
-    const int middle = 45;
-    const uint32_t ink = available ? TEXT : DIM_TEXT;
-    drawDisc(canvas, left + 13, middle, 13, ink);
-    if (key[0] == '-') {
-        drawBox(canvas, left + 6, middle - 1, 14, 3, BACKGROUND);
-    } else {
-        drawCentered(canvas, key, left + 13, middle, 17, 26, BACKGROUND);
+/* Draws a button and its label, ending at right. Returns where it starts. */
+static int drawButton(const Canvas* canvas, const char* key, const char* label,
+                      int right, int middle, uint32_t ink) {
+    const int text_left = right - (int)measureText(label, 18);
+    const bool shoulder = strcmp(key, "R") == 0;
+    const int key_width = (int)measureText(key, 17);
+    int radius = key_width / 2 + 7;
+    if (shoulder) {
+        radius = SHOULDER_WIDTH / 2;
+    } else if (radius < 13) {
+        radius = 13;
     }
-    const int track = (int)drawText(canvas, label, left + 36, middle, 18, ink) + 12;
+    const int center = text_left - 12 - radius;
+    drawText(canvas, label, (float)text_left, middle, 18, ink);
+    if (shoulder) {
+        drawShoulder(canvas, center - radius, middle - SHOULDER_HEIGHT / 2,
+                     ink);
+    } else {
+        drawDisc(canvas, center, middle, radius, ink);
+    }
+    if (strcmp(key, "-") == 0) {
+        /* The font's hyphen is too short to read as the minus button. */
+        drawBox(canvas, center - 7, middle - 1, 14, 3, BACKGROUND);
+    } else {
+        drawCentered(canvas, key, center, middle, 17, 2 * radius, BACKGROUND);
+    }
+    return center - radius;
+}
+
+/* A footer button followed by the switch it flips. Returns where it starts. */
+static int drawToggle(const Canvas* canvas, const char* key, const char* label,
+                      bool on, bool available, int right) {
+    const uint32_t ink = available ? TEXT : DIM_TEXT;
     const uint32_t color = on ? (available ? ACCENT : 0x417073) : 0x626262;
-    drawDisc(canvas, track + 12, middle, 12, color);
-    drawDisc(canvas, track + 32, middle, 12, color);
-    drawBox(canvas, track + 12, middle - 12, 20, 24, color);
-    drawDisc(canvas, track + (on ? 32 : 12), middle, 9,
+    const int track = right - SWITCH_WIDTH;
+    drawDisc(canvas, track + 12, FOOTER_MIDDLE, 12, color);
+    drawDisc(canvas, track + 32, FOOTER_MIDDLE, 12, color);
+    drawBox(canvas, track + 12, FOOTER_MIDDLE - 12, 20, 24, color);
+    drawDisc(canvas, track + (on ? 32 : 12), FOOTER_MIDDLE, 9,
              on && available ? BACKGROUND : ink);
+    return drawButton(canvas, key, label, track - 12, FOOTER_MIDDLE, ink);
+}
+
+/* The version of this build, then the newer release if there is one. */
+static void drawVersion(const Canvas* canvas, const Ui* ui) {
+    int right = UI_WIDTH_PX - MARGIN;
+    if (ui->update_tag) {
+        right = drawButton(canvas, "R", "Update", right, HEADER_MIDDLE, TEXT);
+        char newer[64];
+        (void)snprintf(newer, sizeof(newer), "%s available", ui->update_tag);
+        right -= 20 + (int)measureText(newer, 18);
+        drawText(canvas, newer, (float)right, HEADER_MIDDLE, 18, ACCENT);
+        right -= 28;
+    }
+    if (ui->version) {
+        right -= (int)measureText(ui->version, 18);
+        drawText(canvas, ui->version, (float)right, HEADER_MIDDLE, 18,
+                 DIM_TEXT);
+    }
 }
 
 static void drawHeader(const Canvas* canvas, const Ui* ui) {
     const Catalog* catalog = ui->catalog;
-    const float end = drawText(canvas, "Home Tiles", MARGIN, 45, 28, TEXT);
+    const float end =
+        drawText(canvas, "Home Tiles", MARGIN, HEADER_MIDDLE, 28, TEXT);
     if (catalog->count > 0) {
         size_t shown = 0;
         for (size_t i = 0; i < catalog->count; i++) {
@@ -396,12 +469,9 @@ static void drawHeader(const Canvas* canvas, const Ui* ui) {
         char count[48];
         (void)snprintf(count, sizeof(count), "%zu of %zu shown", shown,
                        catalog->count);
-        drawText(canvas, count, end + 20, 48, 18, DIM_TEXT);
-        drawToggle(canvas, 758, "-", "Custom order", catalog->order_enabled,
-                   !ui->moving);
-        drawToggle(canvas, 1000, "Y", "Last app first", catalog->recent_first,
-                   catalog->order_enabled && !ui->moving);
+        drawText(canvas, count, end + 20, HEADER_MIDDLE + 3, 18, DIM_TEXT);
     }
+    drawVersion(canvas, ui);
     drawBox(canvas, MARGIN, HEADER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
 }
 
@@ -460,32 +530,17 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
     }
 }
 
-/* Draws a button and its label, ending at right. Returns where it starts. */
-static int drawButton(const Canvas* canvas, const char* key, const char* label,
-                      int right, int middle) {
-    const int text_left = right - (int)measureText(label, 18);
-    const int key_width = (int)measureText(key, 17);
-    int radius = key_width / 2 + 7;
-    if (radius < 13) {
-        radius = 13;
-    }
-    const int center = text_left - 12 - radius;
-    drawText(canvas, label, (float)text_left, middle, 18, TEXT);
-    drawDisc(canvas, center, middle, radius, TEXT);
-    drawCentered(canvas, key, center, middle, 17, 2 * radius, BACKGROUND);
-    return center - radius;
-}
-
 static void drawFooter(const Ui* ui, const Canvas* canvas) {
     drawBox(canvas, MARGIN, FOOTER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
     const int right = UI_WIDTH_PX - MARGIN;
     int left = right;
+    const Catalog* catalog = ui->catalog;
     char moving[NRO_TITLE_NAME_MAX + 16] = {0};
     const char* note = ui->message;
     uint32_t note_color = DIM_TEXT;
     if (ui->moving) {
-        left = drawButton(canvas, "B", "Cancel", right, FOOTER_MIDDLE);
-        left = drawButton(canvas, "X/A", "Place", left - 36, FOOTER_MIDDLE);
+        left = drawButton(canvas, "B", "Cancel", right, FOOTER_MIDDLE, TEXT);
+        drawButton(canvas, "X/A", "Place", left - 36, FOOTER_MIDDLE, TEXT);
         if (!note) {
             const Tile* tile = uiCurrentTile(ui);
             (void)snprintf(moving, sizeof(moving), "Moving %s",
@@ -494,22 +549,31 @@ static void drawFooter(const Ui* ui, const Canvas* canvas) {
             note_color = MOVING;
         }
     } else {
-        left = drawButton(canvas, "B", "Exit", right, FOOTER_MIDDLE);
+        left = drawButton(canvas, "B", "Exit", right, FOOTER_MIDDLE, TEXT);
         const Tile* current = uiCurrentTile(ui);
         if (current && !current->is_self) {
             left = drawButton(canvas, "A", current->hidden ? "Show" : "Hide",
-                              left - 36, FOOTER_MIDDLE);
+                              left - 36, FOOTER_MIDDLE, TEXT);
         }
-        if (ui->catalog->count > 0 && ui->catalog->order_enabled) {
-            left = drawButton(canvas, "X", "Move", left - 36, FOOTER_MIDDLE);
+        if (catalog->count > 0 && catalog->order_enabled) {
+            left = drawButton(canvas, "X", "Move", left - 36, FOOTER_MIDDLE,
+                              TEXT);
         }
         if (current && !current->is_self) {
-            left = drawButton(canvas, "+", "Delete", left - 36, FOOTER_MIDDLE);
+            left = drawButton(canvas, "+", "Delete", left - 36, FOOTER_MIDDLE,
+                              TEXT);
+        }
+        if (catalog->count > 0) {
+            left = drawToggle(canvas, "Y", "Last app first",
+                              catalog->recent_first, catalog->order_enabled,
+                              left - 36);
+            drawToggle(canvas, "-", "Custom order", catalog->order_enabled,
+                       true, left - 36);
         }
     }
-    const int width = left - 30 - MARGIN;
-    if (note && width > 60) {
-        drawLeft(canvas, note, MARGIN, FOOTER_MIDDLE, 18, width, note_color);
+    if (note) {
+        drawLeft(canvas, note, MARGIN, NOTE_MIDDLE, 18,
+                 UI_WIDTH_PX - 2 * MARGIN, note_color);
     }
 }
 
@@ -533,8 +597,20 @@ static void drawDeleteDialog(const Canvas* canvas, const Tile* tile) {
                  center, top + 162, 18, width, TEXT);
     const int cancel = drawButton(canvas, "B", "Cancel",
                                   left + DIALOG_WIDTH - DIALOG_PADDING,
-                                  top + 224);
-    drawButton(canvas, "A", "Delete", cancel - 36, top + 224);
+                                  top + 224, TEXT);
+    drawButton(canvas, "A", "Delete", cancel - 36, top + 224, TEXT);
+}
+
+static void drawBusy(const Canvas* canvas, const char* title) {
+    const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2;
+    const int top = (UI_HEIGHT_PX - BUSY_HEIGHT) / 2;
+    const int width = DIALOG_WIDTH - 2 * DIALOG_PADDING;
+    dimScreen(canvas);
+    drawBox(canvas, left, top, DIALOG_WIDTH, BUSY_HEIGHT, BACKGROUND);
+    drawBox(canvas, left, top, DIALOG_WIDTH, 4, ACCENT);
+    drawCentered(canvas, title, UI_WIDTH_PX / 2, top + 54, 26, width, TEXT);
+    drawCentered(canvas, "Do not close Home Tiles.", UI_WIDTH_PX / 2, top + 100,
+                 18, width, DIM_TEXT);
 }
 
 void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
@@ -549,5 +625,8 @@ void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
     const Tile* tile = uiCurrentTile(ui);
     if (ui->confirming_delete && tile) {
         drawDeleteDialog(&canvas, tile);
+    }
+    if (ui->busy) {
+        drawBusy(&canvas, ui->busy);
     }
 }
