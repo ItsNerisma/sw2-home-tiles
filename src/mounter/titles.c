@@ -45,6 +45,7 @@ static bool g_scan_complete;
 static uint64_t g_title_base;
 static TitleEntry g_entries[MOUNTER_TITLE_ID_COUNT];
 static size_t g_entry_count;
+static uint64_t g_path_revision;
 /* Candidate buffers keep the previous state intact until a complete read
  * succeeds; they are static because they are too large for the stack. */
 static TitleEntry g_candidate_entries[MOUNTER_TITLE_ID_COUNT];
@@ -517,13 +518,14 @@ static bool stampUnchanged(const TitleEntry* left, const TitleEntry* right) {
            left->mtime_nsec == right->mtime_nsec;
 }
 
+static int compareEntryPath(const void* key, const void* item) {
+    return strcasecmp(key, ((const TitleEntry*)item)->path);
+}
+
 static const TitleEntry* previousEntry(const char* path) {
-    for (size_t i = 0; i < g_entry_count; i++) {
-        if (titlePathEquals(g_entries[i].path, path)) {
-            return &g_entries[i];
-        }
-    }
-    return NULL;
+    // scanFiles keeps this array in path order until the next scan is complete.
+    return bsearch(path, g_entries, g_entry_count, sizeof(g_entries[0]),
+                   compareEntryPath);
 }
 
 static TitleEntry* appendCandidate(const char* path) {
@@ -569,6 +571,10 @@ static void addFile(const char* path, const struct stat* info) {
     entry->mtime_sec = (uint64_t)info->st_mtim.tv_sec;
     entry->mtime_nsec = (uint64_t)info->st_mtim.tv_nsec;
     const TitleEntry* old = previousEntry(path);
+    if (old && old->has_title_id) {
+        // A hint only: assignTitleIds checks it against the current ids.txt.
+        entry->title_id = old->title_id;
+    }
     const bool same = old && stampUnchanged(old, entry);
     /* A file still being written changes between two polls. */
     if (!same && !g_titles_startup) {
@@ -633,14 +639,18 @@ static bool scanDirectory(const char* folder) {
         if (name[0] == '.') {
             continue;
         }
+        const bool launchable = titlePathIsNro(name) ||
+                                (g_classify_nso && titlePathIsNso(name));
+        // Below /switch we never descend again, so other entries need no stat.
+        if (depth && !launchable) {
+            continue;
+        }
         const int sd_length =
             snprintf(sd_paths[depth], NRO_TITLE_FS_PATH_MAX, "/switch/%s%s%s",
                      folder, depth ? "/" : "", name);
         const int full_length =
             snprintf(full_paths[depth], NRO_TITLE_FS_PATH_MAX, "%s/%s",
                      dir_paths[depth], name);
-        const bool launchable = titlePathIsNro(name) ||
-                                (g_classify_nso && titlePathIsNso(name));
         if (sd_length < 0 || sd_length >= (int)NRO_TITLE_PATH_MAX ||
             full_length < 0 || full_length >= (int)NRO_TITLE_FS_PATH_MAX ||
             strpbrk(name, "\t\r\n")) {
@@ -692,6 +702,16 @@ static void scanFiles(void) {
     /* Directory order is arbitrary; new ids follow path order. */
     qsort(g_candidate_entries, g_candidate_entry_count,
           sizeof(g_candidate_entries[0]), comparePaths);
+    if (g_entry_count != g_candidate_entry_count) {
+        g_path_revision++;
+    } else {
+        for (size_t i = 0; i < g_entry_count; i++) {
+            if (strcmp(g_entries[i].path, g_candidate_entries[i].path) != 0) {
+                g_path_revision++;
+                break;
+            }
+        }
+    }
     memcpy(g_entries, g_candidate_entries,
            g_candidate_entry_count * sizeof(g_entries[0]));
     g_entry_count = g_candidate_entry_count;
@@ -925,7 +945,11 @@ static void assignTitleIds(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
      * changed or its NACP name moved. */
     for (size_t i = 0; i < g_entry_count; i++) {
         TitleEntry* entry = &g_entries[i];
-        const int index = findIdByPath(entry->path);
+        int index = titleIdIndexFor(g_title_base, entry->title_id);
+        if (index < 0 || !g_id_present[index] ||
+            !titlePathEquals(g_ids[index].path, entry->path)) {
+            index = findIdByPath(entry->path);
+        }
         if (entryIgnored(entry) || index < 0 || used[index]) {
             continue;
         }
@@ -1096,6 +1120,10 @@ void titlesPoll(const bool adopted_ids[MOUNTER_TITLE_ID_COUNT],
 
 bool titlesHasUnsettledFiles(void) {
     return g_unsettled_files;
+}
+
+uint64_t titlesPathRevision(void) {
+    return g_path_revision;
 }
 
 size_t titlesCount(void) {

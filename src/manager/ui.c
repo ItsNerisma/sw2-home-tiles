@@ -37,37 +37,109 @@
 #define TEXT 0xFFFFFF
 #define DIM_TEXT 0x999999
 #define ACCENT 0x19D3E0
+#define MOVING 0xFFD45C
 
 typedef struct {
     uint32_t* pixels;
     size_t stride_px;
 } Canvas;
 
-void uiMove(Ui* ui, int columns, int rows) {
-    const int count = (int)ui->catalog->count;
-    if (count == 0) {
-        return;
+static size_t itemCount(const Ui* ui) {
+    return ui->catalog ? ui->catalog->count : 0;
+}
+
+static size_t tileAt(const Ui* ui, size_t index) {
+    return ui->catalog ? ui->catalog->order[index] : CATALOG_NO_TILE;
+}
+
+const Tile* uiCurrentTile(const Ui* ui) {
+    if (!ui->catalog || ui->selected >= itemCount(ui)) {
+        return NULL;
     }
-    const int row = (int)ui->selected / COLUMN_COUNT;
-    const int column = (int)ui->selected % COLUMN_COUNT + columns;
-    const int last_row = (count - 1) / COLUMN_COUNT;
-    if (column < 0 || column >= COLUMN_COUNT || row + rows < 0 ||
-        row + rows > last_row) {
-        return;
-    }
-    int selected = (row + rows) * COLUMN_COUNT + column;
-    if (selected >= count) {
-        /* The last row can be shorter than the one above. */
-        selected = count - 1;
-    }
-    ui->selected = (size_t)selected;
-    const size_t selected_row = ui->selected / COLUMN_COUNT;
-    if (selected_row < ui->first_row) {
-        ui->first_row = selected_row;
-    } else if (selected_row >= ui->first_row + ROW_COUNT) {
-        ui->first_row = selected_row - ROW_COUNT + 1;
+    const size_t tile = tileAt(ui, ui->selected);
+    return tile == CATALOG_NO_TILE ? NULL : &ui->catalog->tiles[tile];
+}
+
+static void scrollToSelection(Ui* ui) {
+    const size_t row = ui->selected / COLUMN_COUNT;
+    if (row < ui->first_row) {
+        ui->first_row = row;
+    } else if (row >= ui->first_row + ROW_COUNT) {
+        ui->first_row = row - ROW_COUNT + 1;
     }
 }
+
+static bool gridTarget(size_t count, size_t selected, int columns, int rows,
+                       size_t* out) {
+    if (count == 0) {
+        return false;
+    }
+    const int row = (int)(selected / COLUMN_COUNT);
+    const int column = (int)(selected % COLUMN_COUNT) + columns;
+    const int last_row = (int)((count - 1) / COLUMN_COUNT);
+    if (column < 0 || column >= COLUMN_COUNT || row + rows < 0 ||
+        row + rows > last_row) {
+        return false;
+    }
+    size_t target = (size_t)((row + rows) * COLUMN_COUNT + column);
+    if (target >= count) {
+        /* The last row can be shorter than the one above. */
+        target = count - 1;
+    }
+    *out = target;
+    return true;
+}
+
+void uiMove(Ui* ui, int columns, int rows) {
+    const size_t count = itemCount(ui);
+    size_t target = 0;
+    if (!gridTarget(count, ui->selected, columns, rows, &target)) {
+        return;
+    }
+    ui->selected = target;
+    scrollToSelection(ui);
+}
+
+void uiStartMove(Ui* ui) {
+    if (itemCount(ui) == 0) {
+        return;
+    }
+    ui->moving = true;
+    ui->move_origin = ui->selected;
+}
+
+void uiMoveGrabbed(Ui* ui, Catalog* catalog, int columns, int rows) {
+    if (!ui->moving || !catalog) {
+        return;
+    }
+    size_t target = ui->selected;
+    if (!gridTarget(catalog->count, ui->selected, columns, rows, &target) ||
+        target == ui->selected) {
+        return;
+    }
+    if (!catalogMoveTile(catalog, ui->selected, target)) {
+        return;
+    }
+    ui->selected = target;
+    scrollToSelection(ui);
+}
+
+void uiStopMove(Ui* ui) {
+    ui->moving = false;
+}
+
+void uiCancelMove(Ui* ui, Catalog* catalog) {
+    if (!ui->moving || !catalog) {
+        return;
+    }
+    if (ui->selected != ui->move_origin &&
+        catalogMoveTile(catalog, ui->selected, ui->move_origin)) {
+        ui->selected = ui->move_origin;
+        scrollToSelection(ui);
+    }
+    ui->moving = false;
+}
+
 
 /* Shapes */
 
@@ -112,17 +184,16 @@ static void drawDisc(const Canvas* canvas, int center_x, int center_y,
     }
 }
 
-static void drawFrame(const Canvas* canvas, int left, int top) {
-    const int inset = FRAME_GAP + FRAME_THICKNESS;
+static void drawFrame(const Canvas* canvas, int left, int top, uint32_t rgb,
+                      int thickness) {
+    const int inset = FRAME_GAP + thickness;
     const int size = ICON_SIZE_PX + 2 * inset;
     left -= inset;
     top -= inset;
-    drawBox(canvas, left, top, size, FRAME_THICKNESS, ACCENT);
-    drawBox(canvas, left, top + size - FRAME_THICKNESS, size, FRAME_THICKNESS,
-            ACCENT);
-    drawBox(canvas, left, top, FRAME_THICKNESS, size, ACCENT);
-    drawBox(canvas, left + size - FRAME_THICKNESS, top, FRAME_THICKNESS, size,
-            ACCENT);
+    drawBox(canvas, left, top, size, thickness, rgb);
+    drawBox(canvas, left, top + size - thickness, size, thickness, rgb);
+    drawBox(canvas, left, top, thickness, size, rgb);
+    drawBox(canvas, left + size - thickness, top, thickness, size, rgb);
 }
 
 static void drawIcon(const Canvas* canvas, const uint32_t* icon, int left,
@@ -228,66 +299,114 @@ static float drawText(const Canvas* canvas, const char* text, float left,
 }
 
 /* A line that is too long ends with three dots. */
+static void fitLine(char line[NRO_TITLE_NAME_MAX + 4], const char* text,
+                    float size, int max_width) {
+    static const char dots[] = "...";
+    (void)snprintf(line, NRO_TITLE_NAME_MAX + sizeof(dots), "%s", text);
+    if (measureText(line, size) <= (float)max_width) {
+        return;
+    }
+    const float room = (float)max_width - measureText(dots, size);
+    const char* end = line;
+    float width = 0;
+    for (const char* next = line; *next != '\0'; end = next) {
+        width += advanceOf(nextCharacter(&next), size);
+        if (width > room) {
+            break;
+        }
+    }
+    memcpy(line + (end - line), dots, sizeof(dots));
+}
+
 static void drawCentered(const Canvas* canvas, const char* text, int center,
                          int middle, float size, int max_width, uint32_t rgb) {
-    static const char dots[] = "...";
-    char line[NRO_TITLE_NAME_MAX + sizeof(dots)];
-    (void)snprintf(line, sizeof(line), "%s", text);
-    if (measureText(line, size) > (float)max_width) {
-        const float room = (float)max_width - measureText(dots, size);
-        const char* end = line;
-        float width = 0;
-        for (const char* next = line; *next != '\0'; end = next) {
-            width += advanceOf(nextCharacter(&next), size);
-            if (width > room) {
-                break;
-            }
-        }
-        memcpy(line + (end - line), dots, sizeof(dots));
-    }
+    char line[NRO_TITLE_NAME_MAX + 4];
+    fitLine(line, text, size, max_width);
     drawText(canvas, line, (float)center - measureText(line, size) / 2, middle,
              size, rgb);
 }
 
+static void drawLeft(const Canvas* canvas, const char* text, int left,
+                     int middle, float size, int max_width, uint32_t rgb) {
+    char line[NRO_TITLE_NAME_MAX + 4];
+    fitLine(line, text, size, max_width);
+    drawText(canvas, line, (float)left, middle, size, rgb);
+}
+
 /* Screen */
 
-static void drawHeader(const Canvas* canvas, const Catalog* catalog) {
-    size_t shown = 0;
-    for (size_t i = 0; i < catalog->count; i++) {
-        shown += !catalog->tiles[i].hidden;
+static void drawToggle(const Canvas* canvas, int left, const char* key,
+                       const char* label, bool on, bool available) {
+    const int middle = 45;
+    const uint32_t ink = available ? TEXT : DIM_TEXT;
+    drawDisc(canvas, left + 13, middle, 13, ink);
+    if (key[0] == '-') {
+        drawBox(canvas, left + 6, middle - 1, 14, 3, BACKGROUND);
+    } else {
+        drawCentered(canvas, key, left + 13, middle, 17, 26, BACKGROUND);
     }
+    const int track = (int)drawText(canvas, label, left + 36, middle, 18, ink) + 12;
+    const uint32_t color = on ? (available ? ACCENT : 0x417073) : 0x626262;
+    drawDisc(canvas, track + 12, middle, 12, color);
+    drawDisc(canvas, track + 32, middle, 12, color);
+    drawBox(canvas, track + 12, middle - 12, 20, 24, color);
+    drawDisc(canvas, track + (on ? 32 : 12), middle, 9,
+             on && available ? BACKGROUND : ink);
+}
+
+static void drawHeader(const Canvas* canvas, const Ui* ui) {
+    const Catalog* catalog = ui->catalog;
     const float end = drawText(canvas, "Home Tiles", MARGIN, 45, 28, TEXT);
     if (catalog->count > 0) {
+        size_t shown = 0;
+        for (size_t i = 0; i < catalog->count; i++) {
+            shown += !catalog->tiles[i].hidden;
+        }
         char count[48];
         (void)snprintf(count, sizeof(count), "%zu of %zu shown", shown,
                        catalog->count);
         drawText(canvas, count, end + 20, 48, 18, DIM_TEXT);
+        drawToggle(canvas, 758, "-", "Custom order", catalog->order_enabled,
+                   !ui->moving);
+        drawToggle(canvas, 1000, "Y", "Last app first", catalog->recent_first,
+                   catalog->order_enabled && !ui->moving);
     }
     drawBox(canvas, MARGIN, HEADER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
 }
 
 static void drawTile(const Ui* ui, const Canvas* canvas, size_t index) {
-    const Tile* tile = &ui->catalog->tiles[index];
+    const size_t tile_index = tileAt(ui, index);
+    if (tile_index == CATALOG_NO_TILE) {
+        return;
+    }
+    const Tile* tile = &ui->catalog->tiles[tile_index];
     const int left = GRID_LEFT + (int)(index % COLUMN_COUNT) * COLUMN_PITCH;
     const int top =
         GRID_TOP + (int)(index / COLUMN_COUNT - ui->first_row) * ROW_PITCH;
-    const uint32_t* icon = iconGet(ui->catalog, index);
+    const uint32_t* icon = iconGet(ui->catalog, tile_index);
+    const bool faded = tile->hidden;
     if (icon) {
-        drawIcon(canvas, icon, left, top, tile->hidden);
+        drawIcon(canvas, icon, left, top, faded);
     }
     if (index == ui->selected) {
-        drawFrame(canvas, left, top);
+        if (ui->moving) {
+            drawFrame(canvas, left, top, MOVING, 6);
+        } else {
+            drawFrame(canvas, left, top, ACCENT, FRAME_THICKNESS);
+        }
     }
     const int center = left + ICON_SIZE_PX / 2;
     drawCentered(canvas, tile->name, center, top + ICON_SIZE_PX + 27, 18,
-                 NAME_WIDTH, tile->hidden ? DIM_TEXT : TEXT);
-    drawCentered(canvas, tile->hidden ? "Hidden" : "Shown", center,
-                 top + ICON_SIZE_PX + 50, 15, NAME_WIDTH,
-                 tile->hidden ? DIM_TEXT : ACCENT);
+                 NAME_WIDTH, faded ? DIM_TEXT : TEXT);
+    const char* status = tile->is_self
+                             ? "This app"
+                             : (tile->hidden ? "Hidden" : "Shown");
+    drawCentered(canvas, status, center, top + ICON_SIZE_PX + 50, 15,
+                 NAME_WIDTH, faded ? DIM_TEXT : ACCENT);
 }
 
 static void drawGrid(const Ui* ui, const Canvas* canvas) {
-    const size_t count = ui->catalog->count;
+    const size_t count = itemCount(ui);
     if (count == 0) {
         drawCentered(canvas, "No homebrew found", UI_WIDTH_PX / 2, 340, 26,
                      UI_WIDTH_PX, TEXT);
@@ -301,7 +420,7 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
          i++) {
         drawTile(ui, canvas, i);
     }
-    const int rows = (int)(count - 1) / COLUMN_COUNT + 1;
+    const int rows = (int)((count - 1) / COLUMN_COUNT) + 1;
     if (rows > ROW_COUNT) {
         drawBox(canvas, SCROLL_LEFT, GRID_TOP, 4, SCROLL_HEIGHT, 0x444444);
         drawBox(canvas, SCROLL_LEFT,
@@ -314,22 +433,49 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
 static int drawButton(const Canvas* canvas, const char* key, const char* label,
                       int right) {
     const int text_left = right - (int)measureText(label, 18);
-    const int center = text_left - 22;
+    const int key_width = (int)measureText(key, 17);
+    int radius = key_width / 2 + 7;
+    if (radius < 13) {
+        radius = 13;
+    }
+    const int center = text_left - 12 - radius;
     drawText(canvas, label, (float)text_left, FOOTER_MIDDLE, 18, TEXT);
-    drawDisc(canvas, center, FOOTER_MIDDLE, 13, TEXT);
-    drawCentered(canvas, key, center, FOOTER_MIDDLE, 17, 26, BACKGROUND);
-    return center - 13;
+    drawDisc(canvas, center, FOOTER_MIDDLE, radius, TEXT);
+    drawCentered(canvas, key, center, FOOTER_MIDDLE, 17, 2 * radius, BACKGROUND);
+    return center - radius;
 }
 
 static void drawFooter(const Ui* ui, const Canvas* canvas) {
     drawBox(canvas, MARGIN, FOOTER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
-    const int left = drawButton(canvas, "B", "Exit", UI_WIDTH_PX - MARGIN);
-    if (ui->catalog->count > 0) {
-        const bool hidden = ui->catalog->tiles[ui->selected].hidden;
-        drawButton(canvas, "A", hidden ? "Show" : "Hide", left - 36);
+    const int right = UI_WIDTH_PX - MARGIN;
+    int left = right;
+    char moving[NRO_TITLE_NAME_MAX + 16] = {0};
+    const char* note = ui->message;
+    uint32_t note_color = DIM_TEXT;
+    if (ui->moving) {
+        left = drawButton(canvas, "B", "Cancel", right);
+        left = drawButton(canvas, "X/A", "Place", left - 36);
+        if (!note) {
+            const Tile* tile = uiCurrentTile(ui);
+            (void)snprintf(moving, sizeof(moving), "Moving %s",
+                           tile ? tile->name : "tile");
+            note = moving;
+            note_color = MOVING;
+        }
+    } else {
+        left = drawButton(canvas, "B", "Exit", right);
+        const Tile* current = uiCurrentTile(ui);
+        if (current && !current->is_self) {
+            left = drawButton(canvas, "A", current->hidden ? "Show" : "Hide",
+                              left - 36);
+        }
+        if (ui->catalog->count > 0 && ui->catalog->order_enabled) {
+            left = drawButton(canvas, "X", "Move", left - 36);
+        }
     }
-    if (ui->message) {
-        drawText(canvas, ui->message, MARGIN, FOOTER_MIDDLE, 18, DIM_TEXT);
+    const int width = left - 30 - MARGIN;
+    if (note && width > 60) {
+        drawLeft(canvas, note, MARGIN, FOOTER_MIDDLE, 18, width, note_color);
     }
 }
 
@@ -339,7 +485,7 @@ void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
     if (g_font_count == 0) {
         return;
     }
-    drawHeader(&canvas, ui->catalog);
+    drawHeader(&canvas, ui);
     drawGrid(ui, &canvas);
     drawFooter(ui, &canvas);
 }

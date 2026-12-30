@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "home.h"
+#include "home_order.h"
 #include "install.h"
 #include "mounter/nso.h"
 #include "mounter/registry.h"
@@ -16,7 +17,7 @@
 // record per storage. Never choose between conflicting installations.
 static MounterTitleRecord g_records[2 * SLOT_COUNT];
 static const MounterTitleRecord* g_installed[SLOT_COUNT];
-static bool g_visible[SLOT_COUNT];
+static RegistryMenu g_menu;
 static bool g_reserved[SLOT_COUNT];
 static bool g_registry_ready;
 static bool g_started;
@@ -67,7 +68,7 @@ bool homeStart(void) {
     return true;
 }
 
-static bool snapshot(void) {
+static bool snapshot(uint64_t recent_id) {
     if (!g_registry_ready) {
         g_registry_ready = registryInitialize();
         if (!g_registry_ready) {
@@ -83,12 +84,12 @@ static bool snapshot(void) {
     const uint8_t required =
         (uint8_t)(1u << REGISTRY_STORAGE_BUILTIN_USER);
     if ((report.opened_mask & required) != required || report.incomplete ||
-        !registryListVisible(g_title_base, g_visible)) {
+        !registryListMenu(g_title_base, recent_id, &g_menu)) {
         return false;
     }
     memset(g_installed, 0, sizeof(g_installed));
     for (unsigned i = 0; i < SLOT_COUNT; ++i) {
-        g_reserved[i] |= report.occupied[i] || g_visible[i];
+        g_reserved[i] |= report.occupied[i] || g_menu.position[i] != 0;
     }
     for (size_t i = 0; i < count; ++i) {
         const MounterTitleRecord* record = &g_records[i];
@@ -111,10 +112,11 @@ uint32_t homePoll(uint64_t running_id, bool allow_install) {
     if (!g_started) {
         return 5000;
     }
-    const bool ready = snapshot();
+    const bool ready = snapshot(homeOrderObserve(running_id));
     titlesPoll(g_reserved, ready);
     if (titlesFlush() && titlesCanReconcile() && ready && allow_install) {
-        installPoll(running_id, g_installed);
+        const bool changed = installPoll(running_id, g_installed);
+        homeOrderPoll(&g_menu, changed);
     }
     if (!titlesHasUnsettledFiles()) {
         g_quick_polls = 0;
@@ -130,6 +132,7 @@ void homeStop(uint64_t running_id) {
         return;
     }
     installStop(running_id);
+    homeOrderStop();
     if (g_registry_ready) {
         registryExit();
         g_registry_ready = false;

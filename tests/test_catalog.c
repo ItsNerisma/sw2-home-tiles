@@ -48,6 +48,12 @@ static uint64_t g_refresh_last_ids[64];
 static long g_next_mtime = 1700000000;
 static uint64_t g_retracted[64];
 static size_t g_retract_count;
+static size_t g_menu_listings;
+static uint64_t g_ns_order[64];
+static size_t g_ns_order_count;
+static uint64_t g_touch_log[64];
+static size_t g_touch_count;
+#define GAME_ID UINT64_C(0x0100000000001000)
 
 bool registryInitialize(void) {
     return true;
@@ -94,11 +100,38 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
     return g_installed_record_count;
 }
 
-bool registryListVisible(uint64_t base,
-                         bool visible[MOUNTER_TITLE_ID_COUNT]) {
-    (void)base;
-    memset(visible, 0, MOUNTER_TITLE_ID_COUNT * sizeof(visible[0]));
+bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
+    g_menu_listings++;
+    memset(menu, 0, sizeof(*menu));
+    for (size_t i = 0; i < g_ns_order_count; i++) {
+        const int slot = titleIdIndexFor(base, g_ns_order[i]);
+        if (slot >= 0) {
+            menu->duplicate |= menu->position[slot] != 0;
+            menu->position[slot] = (uint32_t)i + 1;
+        }
+        if (g_ns_order[i] == recent_id) {
+            menu->recent_position = (uint32_t)i + 1;
+        }
+    }
     return true;
+}
+
+uint32_t registryTouchApplication(uint64_t title_id) {
+    assert(g_touch_count < 64u);
+    g_touch_log[g_touch_count++] = title_id;
+    size_t at = g_ns_order_count;
+    for (size_t i = 0; i < g_ns_order_count; i++) {
+        if (g_ns_order[i] == title_id) {
+            at = i;
+            break;
+        }
+    }
+    assert(at < g_ns_order_count);
+    for (size_t i = at; i > 0; i--) {
+        g_ns_order[i] = g_ns_order[i - 1];
+    }
+    g_ns_order[0] = title_id;
+    return 0;
 }
 
 bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
@@ -189,6 +222,11 @@ static void resetMocks(void) {
     memset(g_registered_content, 0, sizeof(g_registered_content));
     memset(g_removed, 0, sizeof(g_removed));
     memset(g_installed_records, 0, sizeof(g_installed_records));
+    g_menu_listings = 0;
+    g_ns_order_count = 0u;
+    g_touch_count = 0u;
+    memset(g_ns_order, 0, sizeof(g_ns_order));
+    memset(g_touch_log, 0, sizeof(g_touch_log));
 }
 
 static void writeFixtureDonor(void);
@@ -1207,6 +1245,215 @@ static void testListingProblems(void) {
     printf("[PASS] listing problems never reuse an installed id\n");
 }
 
+static void testOrderOnConsole(void) {
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
+    makeNroFileFs("/switch/top.nro", "Top", NULL);
+    startCatalog();
+    pollOnce();
+    assert(g_installed_record_count == 3u);
+
+    /* The console lists the three tiles, followed by a game. */
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t top = TITLE_ID_FROM_INDEX(2u);
+    g_ns_order[0] = top;
+    g_ns_order[1] = alpha;
+    g_ns_order[2] = beta;
+    g_ns_order[3] = GAME_ID;
+    g_ns_order_count = 4u;
+
+    writeText(MOUNTER_DIR "/order.txt", "position=before\ntop.nro\nalpha.nro\n");
+    pollOnce();
+    /* beta is absent from order.txt, so it is new and moves to the head. */
+    assert(g_touch_count == 1u && g_touch_log[0] == beta);
+    assert(g_ns_order[0] == beta && g_ns_order[1] == top &&
+           g_ns_order[2] == alpha && g_ns_order[3] == GAME_ID);
+
+    g_menu_listings = 0;
+    for (int i = 0; i < 10; i++) {
+        pollOnce();
+    }
+    assert(g_touch_count == 1u && g_menu_listings == 10u);
+    printf("[PASS] 10 unchanged polls: %zu HOME listings, no extra moves\n",
+           g_menu_listings);
+
+    /* Save the current order, then add a fourth tile at the end of NS. */
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=before\nbeta.nro\ntop.nro\nalpha.nro\n");
+    makeNroFileFs("/switch/apps/zeta.nro", "Zeta", NULL);
+    pollOnce();
+    pollOnce();
+    pollOnce();
+    const uint64_t zeta = TITLE_ID_FROM_INDEX(3u);
+    assert(g_installed_record_count == 4u);
+    g_ns_order[3] = zeta;
+    g_ns_order[4] = GAME_ID;
+    g_ns_order_count = 5u;
+    pollOnce();
+    pollOnce();
+    assert(g_touch_count == 2u && g_touch_log[1] == zeta);
+    assert(g_ns_order[0] == zeta && g_ns_order[1] == beta &&
+           g_ns_order[2] == top && g_ns_order[3] == alpha &&
+           g_ns_order[4] == GAME_ID);
+
+    /* A game ahead of the tiles makes every homebrew move, in reverse
+     * desired order, without touching the game. */
+    g_ns_order[0] = GAME_ID;
+    g_ns_order[1] = alpha;
+    g_ns_order[2] = beta;
+    g_ns_order[3] = top;
+    g_ns_order[4] = zeta;
+    g_touch_count = 0u;
+    pollOnce();
+    pollOnce();
+    assert(g_touch_count == 4u);
+    assert(g_touch_log[0] == alpha && g_touch_log[1] == top &&
+           g_touch_log[2] == beta && g_touch_log[3] == zeta);
+    assert(g_ns_order[0] == zeta && g_ns_order[1] == beta &&
+           g_ns_order[2] == top && g_ns_order[3] == alpha &&
+           g_ns_order[4] == GAME_ID);
+    printf("[PASS] order.txt applies to NS with new homebrews first\n");
+}
+
+static void testOrderUpdates(void) {
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    g_ns_order[0] = alpha;
+    g_ns_order[1] = beta;
+    g_ns_order_count = 2;
+    const char* path = MOUNTER_DIR "/order.txt";
+    const struct timespec times[2] = {{1700000000, 0}, {1700000000, 0}};
+    writeText(path, "alpha.nro\nbeta.nro\n");
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+    pollTwice();
+    assert(g_touch_count == 0);
+    writeText(path, "beta.nro\nalpha.nro\n");
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+    pollOnce();
+    assert(g_touch_count == 1 && g_ns_order[0] == beta);
+
+    // Same paths in the same slots, except one rename using the same title ID.
+    renameFs("/switch/apps/alpha.nro", "/switch/apps/another.nro");
+    pollTwice();
+    assert(g_touch_count == 2 && g_ns_order[0] == alpha);
+    assert(g_installed_record_count == 2);
+
+    FILE* file = fopen(path, "wb");
+    assert(file);
+    for (size_t i = 0; i < 1024; i++) {
+        assert(fputs("# comment\n", file) >= 0);
+    }
+    assert(fputs("beta.nro\nanother.nro\n", file) >= 0 && fclose(file) == 0);
+    g_ns_order[2] = alpha;
+    g_ns_order_count = 3;
+    pollOnce();
+    assert(g_touch_count == 2); // Ambiguous NS snapshot.
+    g_ns_order_count = 2;
+    pollTwice();
+    assert(g_touch_count == 3 && g_ns_order[0] == beta);
+    writeText(path, "enabled=off\nanother.nro\nbeta.nro\n");
+    g_menu_listings = 0;
+    makeNroFileFs("/switch/apps/extra.nro", "Extra", NULL);
+    pollTwice();
+    assert(g_installed_record_count == 3 && g_menu_listings == 2);
+    assert(g_touch_count == 3);
+    printf("[PASS] same-stamp edits, rename, large orders, duplicate NS and native mode\n");
+}
+
+static void testOrderDuringLaunch(void) {
+    resetFixture();
+    makeNroFileFs("/switch/apps/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/apps/beta.nro", "Beta", NULL);
+    makeNroFileFs("/switch/top.nro", "Top", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t top = TITLE_ID_FROM_INDEX(2u);
+    const uint64_t launched[] = {top, alpha, beta, GAME_ID};
+    memcpy(g_ns_order, launched, sizeof(launched));
+    g_ns_order_count = 4;
+    homePoll(top, true);
+    assert(g_touch_count == 0); // No order.txt: leave HOME alone.
+
+    writeText(MOUNTER_DIR "/order.txt", "enabled=off\nalpha.nro\nbeta.nro\ntop.nro\n");
+    homePoll(top, true);
+    pollTwice();
+    assert(g_touch_count == 0);
+    writeText(MOUNTER_DIR "/order.txt", "alpha.nro\nbeta.nro\ntop.nro\n");
+    homePoll(top, true);
+    pollTwice();
+    assert(g_touch_count == 0); // Last app first is the default.
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=before\nalpha.nro\nbeta.nro\ntop.nro\n");
+    homePoll(top, true);
+    const uint64_t fixed[] = {alpha, beta, top, GAME_ID};
+    assert(memcmp(g_ns_order, fixed, sizeof(fixed)) == 0);
+    assert(g_touch_count == 2);
+    homePoll(top, true);
+    pollTwice();
+    assert(g_touch_count == 2);
+
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=after_recent\nalpha.nro\nbeta.nro\ntop.nro\n");
+    memcpy(g_ns_order, launched, sizeof(launched));
+    g_touch_count = 0;
+    homePoll(top, true);
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // HOME promotes the new launch but leaves the previous one in second place.
+    const uint64_t second[] = {beta, top, alpha, GAME_ID};
+    memcpy(g_ns_order, second, sizeof(second));
+    homePoll(beta, true);
+    const uint64_t recent[] = {beta, alpha, top, GAME_ID};
+    assert(memcmp(g_ns_order, recent, sizeof(recent)) == 0);
+    g_touch_count = 0;
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    const uint64_t game[] = {GAME_ID, beta, alpha, top};
+    memcpy(g_ns_order, game, sizeof(game));
+    homePoll(GAME_ID, true);
+    const uint64_t game_first[] = {GAME_ID, alpha, beta, top};
+    assert(memcmp(g_ns_order, game_first, sizeof(game_first)) == 0);
+    g_touch_count = 0;
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // A deleted tile can linger in the NS listing for one poll.
+    memcpy(g_ns_order, recent, sizeof(recent));
+    homePoll(beta, true);
+    consoleDelete(beta);
+    pollOnce();
+    assert(g_ns_order[0] == alpha && g_ns_order[1] == top);
+    assert(g_touch_count == 2 && g_touch_log[0] == top && g_touch_log[1] == alpha);
+    g_ns_order[2] = GAME_ID;
+    g_ns_order_count = 3;
+    g_touch_count = 0;
+    pollOnce();
+    assert(g_touch_count == 0);
+
+    g_ns_order[0] = top;
+    g_ns_order[1] = alpha;
+    homePoll(top, true);
+    pollOnce();
+    removeFs("/switch/top.nro");
+    g_ns_order[0] = GAME_ID;
+    g_ns_order_count = 2;
+    pollTwice();
+    assert(g_installed_record_count == 1 && g_ns_order[0] == alpha);
+    assert(g_touch_count == 1 && g_touch_log[0] == alpha);
+    printf("[PASS] fixed and recent-first order during launch, exit and removal\n");
+}
+
 int main(void) {
     testScanAndMount();
     testSysModulesAndExclusions();
@@ -1227,6 +1474,9 @@ int main(void) {
     testIdsUntrustedKeepsAssociations();
     testIdsTmpCoexistenceAndRenameFailure();
     testListingProblems();
+    testOrderOnConsole();
+    testOrderUpdates();
+    testOrderDuringLaunch();
 
     homeStop(0u);
     assert(system("rm -rf " CATALOG_TEST_ROOT) == 0);

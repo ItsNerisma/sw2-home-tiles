@@ -175,18 +175,6 @@ bool installAllowsTitleId(uint64_t title_id) {
            donorAllowsTitleId(&g_donor, title_id);
 }
 
-static const TitleEntry* findTitleEntry(uint64_t title_id) {
-    const TitleEntry* entries = titlesEntries();
-    const size_t count = titlesCount();
-    for (size_t i = 0; i < count; i++) {
-        const TitleEntry* entry = &entries[i];
-        if (entry->has_title_id && entry->title_id == title_id) {
-            return entry;
-        }
-    }
-    return NULL;
-}
-
 /* Sys-module NSOs are excluded from the catalog (kaiHEN has no TCP loader for
  * them), so every present NRO and application NSO becomes an installed tile. */
 static bool entryWanted(const TitleEntry* entry) {
@@ -495,26 +483,28 @@ static void adoptInstalled(const MounterTitleRecord* const installed[]) {
     }
 }
 
-void installPoll(uint64_t running_id,
+bool installPoll(uint64_t running_id,
                  const MounterTitleRecord* const installed[]) {
     if (!g_started || !g_available || !installed) {
-        return;
+        return false;
     }
     const uint64_t now = nowMs();
     g_menu_dirty_count = 0;
     hideDeletedTitles(installed, running_id);
     adoptInstalled(installed);
 
+    static const TitleEntry* by_slot[INSTALL_SLOT_COUNT];
+    memset(by_slot, 0, sizeof(by_slot));
     const TitleEntry* entries = titlesEntries();
     const size_t count = titlesCount();
     for (size_t i = 0; i < count; i++) {
         const TitleEntry* current = &entries[i];
-        if (current->state != TITLE_ENTRY_PRESENT ||
-            !entryWanted(current)) {
+        const int slot = titleIdIndexFor(g_title_base, current->title_id);
+        if (!current->has_title_id || slot < 0) {
             continue;
         }
-        const int slot = titleIdIndexFor(g_title_base, current->title_id);
-        if (slot < 0) {
+        by_slot[slot] = current;
+        if (current->state != TITLE_ENTRY_PRESENT || !entryWanted(current)) {
             continue;
         }
         InstallEntry* entry = &g_entries[slot];
@@ -532,7 +522,7 @@ void installPoll(uint64_t running_id,
             continue;
         }
         const uint64_t title_id = titleIdForSlot(slot);
-        const TitleEntry* current = findTitleEntry(title_id);
+        const TitleEntry* current = by_slot[slot];
         const bool wanted = entryWanted(current) &&
                             current->state == TITLE_ENTRY_PRESENT;
         const bool unknown = current && !current->hidden &&
@@ -554,6 +544,7 @@ void installPoll(uint64_t running_id,
     if (g_menu_dirty_count > 0u) {
         registryRefreshMenu(g_menu_dirty_ids, g_menu_dirty_count);
     }
+    return g_menu_dirty_count != 0;
 }
 
 void installStop(uint64_t running_id) {

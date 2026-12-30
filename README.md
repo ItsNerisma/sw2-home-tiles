@@ -6,18 +6,20 @@
 
 **Launch Switch 2 homebrew directly from the HOME Menu.**
 
-[Everyday use](#everyday-use) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Install](#install) · [Everyday use](#everyday-use) · [Tile order](#tile-order) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 </div>
 
-A kaiHEN plugin that gives each homebrew in your `switch` folder its own HOME tile. An optional companion NRO lets you hide or show them.
+This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile. Use the optional companion to hide, show or reorder tiles.
 
 ![Switch 2 HOME Menu with the tiles of two homebrew, WebFile Manager and Home Tiles](docs/home-menu.jpg)
 
 > [!WARNING]
 > Experimental, for firmware 23.0.1 only. The plugin patches the system in memory and writes to the console's title database. Keep backups.
 
-## Install
+---
+
+### Install
 
 You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. The `20261201.1` release is too old.
 
@@ -31,7 +33,9 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
 2. Put your homebrew in `/switch` or one folder below it.
 3. Restart the console.
 
-## Everyday use
+---
+
+### Everyday use
 
 | To… | Do this |
 | --- | --- |
@@ -41,11 +45,27 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
 | Show a hidden tile | Press A on it in the companion. |
 | Remove a tile | Close the app and move its file out of `/switch`. |
 
-HOME follows within a few seconds. Hiding a tile never deletes the app's file.
+HOME updates within a few seconds. Hiding a tile never deletes the app's file. Without the companion, remove the tile's marker from `/switch/sw2-home-tiles/config/hidden/` to show it again. Older `hidden.txt` lists still work.
 
-Without the companion, delete the tile's file in `/switch/sw2-home-tiles/config/hidden/` to show it again. `hidden.txt` still works but is no longer needed.
+---
 
-## Troubleshooting
+### Tile order
+
+HOME keeps its usual order until you turn on **Custom order** in the companion.
+
+| Button | Action |
+| --- | --- |
+| **−** | Toggle **Custom order**. Turning it off keeps your saved layout. |
+| **X** | Pick up a tile. Move it with the D-pad or stick, then press **X** or **A** to save, or **B** to cancel. |
+| **Y** | Toggle **Last app first**. Turn it off for a fixed order. |
+
+**Last app first** starts on. The last app or game the plugin saw running stays first, followed by your homebrew tiles, then the remaining games. The plugin forgets the last app on restart and can miss apps closed between scans.
+
+The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. New homebrews appear before those on the list. Hidden tiles keep their place when you show them again.
+
+---
+
+### Troubleshooting
 
 **An app is missing.** Its file must be at most one folder below `/switch`. System modules are not supported.
 
@@ -59,7 +79,9 @@ Without the companion, delete the tile's file in `/switch/sw2-home-tiles/config/
 
 **Reporting a problem?** Include the firmware and kaiHEN versions, the file type and what happened. Do not upload raw logs or the contents of `config/`: they can contain private keys and license data.
 
-## Development
+---
+
+### Development
 
 Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://github.com/ItsNerisma/sw2-log-lib) next to this repository. The companion also needs [sw2-notify-lib](https://github.com/ItsNerisma/sw2-notify-lib) there.
 
@@ -72,11 +94,15 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 
 `make kaihen` downloads a pinned [okaihen](https://github.com/HerXayah/okaihen/tree/f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb) library.
 
-## Credits
+---
+
+### Credits
 
 - [sw2-nro-forwarder](https://github.com/ImDella/sw2-nro-forwarder) (GPL-2.0): Switch 2 file formats and NPDM handling.
 - [stb](https://github.com/nothings/stb) (public domain or MIT): fonts and icons in the companion NRO.
 
-## License
+---
+
+### License
 
 GPL-2.0-only

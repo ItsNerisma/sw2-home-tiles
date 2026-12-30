@@ -68,7 +68,8 @@ TEST_SOURCES := \
     src/mounter/donor.c \
     src/mounter/ticket.c \
     src/mounter/default_icon.c \
-    src/shared/title_files.c
+    src/shared/title_files.c \
+    src/shared/tile_order.c
 CATALOG_TEST_SOURCES := \
     tests/test_catalog.c \
     tests/nro_host_blob.c \
@@ -82,7 +83,9 @@ CATALOG_TEST_SOURCES := \
     src/mounter/default_icon.c \
     src/mounter/titles.c \
     src/kaihen/home.c \
-    src/kaihen/install.c
+    src/kaihen/home_order.c \
+    src/kaihen/install.c \
+    src/shared/tile_order.c
 TITLES_TEST_SOURCES := \
     tests/test_titles.c \
     src/shared/title_files.c
@@ -104,6 +107,12 @@ $(BUILD)/test_formats: $(TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(TEST_SOURCES) -o $@
 
+$(BUILD)/test_order: tests/test_order.c src/shared/tile_order.c \
+    src/shared/tile_order.h src/shared/title_files.c src/shared/title_files.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -DMOUNTER_SD_PREFIX='"."' \
+	    tests/test_order.c src/shared/tile_order.c src/shared/title_files.c -o $@
+
 $(BUILD)/test_titles: $(TITLES_TEST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(TITLES_TEST_SOURCES) -o $@
@@ -122,9 +131,11 @@ $(BUILD)/test_power: tests/test_power.c src/mounter/power.c src/mounter/power.h 
 	$(HOST_CC) -Itests/power_stub $(HOST_CFLAGS) tests/test_power.c \
 	    src/mounter/power.c -o $@
 
-test: $(BUILD)/test_formats $(BUILD)/test_catalog $(BUILD)/test_titles \
-      $(BUILD)/test_install $(BUILD)/test_power test-kaihen test-manager
+test: $(BUILD)/test_formats $(BUILD)/test_order $(BUILD)/test_catalog \
+      $(BUILD)/test_titles $(BUILD)/test_install $(BUILD)/test_power \
+      test-kaihen test-manager
 	./$(BUILD)/test_formats
+	./$(BUILD)/test_order
 	./$(BUILD)/test_titles
 	./$(BUILD)/test_install
 	./$(BUILD)/test_power

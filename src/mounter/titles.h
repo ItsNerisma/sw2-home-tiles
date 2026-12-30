@@ -58,6 +58,8 @@ void titlesHide(uint64_t title_id);
  * consider complete; another poll is needed before that file is mounted. */
 bool titlesHasUnsettledFiles(void);
 
+/* Changes when the paths in titlesEntries() change, not on visibility or ID edits. */
+uint64_t titlesPathRevision(void);
 size_t titlesCount(void);
 const TitleEntry* titlesEntries(void);
 

@@ -28,8 +28,9 @@ bool installAllowsTitleId(uint64_t title_id);
 /* Reconciles tiles with the registry: an application NSO is embedded as
  * main, an NRO is embedded as an NRO host forwarder. installed is the current
  * snapshot from registryListMounterTitles() indexed by slot. The caller owns
- * the registry and has verified the snapshot is complete. */
-void installPoll(uint64_t running_id,
+ * the registry and has verified the snapshot is complete. Returns true if
+ * the HOME listing may have changed during reconciliation. */
+bool installPoll(uint64_t running_id,
                  const MounterTitleRecord* const installed[]);
 
 /* Retracts tiles registered or re-registered by this run and keeps their

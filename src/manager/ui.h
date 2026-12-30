@@ -17,6 +17,8 @@ typedef struct {
     size_t selected;
     size_t first_row;    /* The first of the two rows on screen. */
     const char* message; /* At the bottom of the screen, or NULL. */
+    bool moving;         /* The selected tile is being moved. */
+    size_t move_origin;  /* Display slot before the tile was grabbed. */
 } Ui;
 
 /* Adds a font, whose data must stay valid. A character comes from the first
@@ -25,6 +27,14 @@ bool uiAddFont(const uint8_t* data);
 
 /* Moves the selection and scrolls to it. Stops at the edges of the grid. */
 void uiMove(Ui* ui, int columns, int rows);
+
+/* Direct tile movement. Moving changes catalog->order immediately; canceling
+ * puts the tile back at the slot where it was grabbed. */
+void uiStartMove(Ui* ui);
+void uiMoveGrabbed(Ui* ui, Catalog* catalog, int columns, int rows);
+void uiStopMove(Ui* ui);
+void uiCancelMove(Ui* ui, Catalog* catalog);
+const Tile* uiCurrentTile(const Ui* ui);
 
 /* Draws everything, as opaque RGBA8 pixels stored row by row. */
 void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px);

@@ -154,13 +154,6 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
     return 0;
 }
 
-bool registryListVisible(uint64_t base,
-                         bool visible[MOUNTER_TITLE_ID_COUNT]) {
-    (void)base;
-    memset(visible, 0, MOUNTER_TITLE_ID_COUNT * sizeof(*visible));
-    return true;
-}
-
 bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
                            RegisteredTitleInfo* out_info, char* err,
                            size_t err_cap) {

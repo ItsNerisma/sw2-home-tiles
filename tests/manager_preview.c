@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "manager/catalog.h"
@@ -33,6 +34,7 @@ int main(int argc, char** argv) {
     (void)catalogLoad(&catalog, NULL);
 
     Ui ui = {.catalog = &catalog};
+    const char* mode = getenv("PREVIEW_MODE");
     for (int i = atoi(argv[3]); i > 0; i--) {
         /* As a user would: along the row, then down and back to its start. */
         const size_t before = ui.selected;
@@ -43,6 +45,10 @@ int main(int argc, char** argv) {
                 uiMove(&ui, -1, 0);
             }
         }
+    }
+    if (mode && strcmp(mode, "moving") == 0) {
+        uiStartMove(&ui);
+        uiMoveGrabbed(&ui, &catalog, 1, 0);
     }
     uiDraw(&ui, pixels, UI_WIDTH_PX);
     fprintf(out, "P6 %d %d 255\n", UI_WIDTH_PX, UI_HEIGHT_PX);

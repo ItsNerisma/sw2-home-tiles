@@ -135,11 +135,11 @@ static Result pushApplicationRecord(uint64_t title_id,
     );
 }
 
-bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]) {
+bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
     if (!g_ns_ready) {
         return false;
     }
-    memset(visible, 0, MOUNTER_TITLE_ID_COUNT * sizeof(*visible));
+    memset(menu, 0, sizeof(*menu));
     static NsApplicationRecord records[64];
     const s32 capacity = (s32)(sizeof(records) / sizeof(records[0]));
     for (s32 offset = 0; offset < 65536;) {
@@ -152,14 +152,28 @@ bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]) {
             return true;
         }
         for (s32 i = 0; i < count; ++i) {
-            const int index = titleIdIndexFor(base, records[i].application_id);
+            const uint64_t id = records[i].application_id;
+            const uint32_t position = (uint32_t)(offset + i + 1);
+            const int index = titleIdIndexFor(base, id);
             if (index >= 0) {
-                visible[index] = true;
+                menu->duplicate |= menu->position[index] != 0;
+                menu->position[index] = position;
+            }
+            if (recent_id && id == recent_id) {
+                menu->duplicate |= menu->recent_position != 0;
+                menu->recent_position = position;
             }
         }
         offset += count;
     }
     return false;
+}
+
+uint32_t registryTouchApplication(uint64_t title_id) {
+    if (!g_ns_ready) {
+        return (uint32_t)MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    return (uint32_t)nsTouchApplication(title_id);
 }
 
 static Result deleteApplicationRecord(uint64_t title_id) {

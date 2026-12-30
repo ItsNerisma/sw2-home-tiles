@@ -53,10 +53,16 @@ size_t registryListMounterTitles(uint64_t min, uint64_t max, MounterTitleRecord*
     return duplicate ? 2 : 1;
 }
 
-bool registryListVisible(uint64_t base, bool records[MOUNTER_TITLE_ID_COUNT]) {
+bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
+    (void)recent_id;
     assert(base == MOUNTER_TITLE_ID_BASE);
-    memset(records, 0, MOUNTER_TITLE_ID_COUNT * sizeof(*records));
+    memset(menu, 0, sizeof(*menu));
     return !ns_failed;
+}
+
+uint32_t registryTouchApplication(uint64_t title_id) {
+    (void)title_id;
+    return 0;
 }
 
 RegistryPresence registryCheckTitle(uint64_t id, const RegisteredTitleInfo* info) {

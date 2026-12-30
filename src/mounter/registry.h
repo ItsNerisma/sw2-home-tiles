@@ -52,9 +52,19 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
                                  MounterTitleRecord* out, size_t max,
                                  RegistryListReport* report);
 
-/* Snapshot the NS records in the catalog range. A partial snapshot must
- * never be treated as evidence that an application record is missing. */
-bool registryListVisible(uint64_t base, bool visible[MOUNTER_TITLE_ID_COUNT]);
+/* One-based HOME positions double as visibility flags. Zero means absent.
+ * Only the last running app can be needed outside the catalog range. */
+typedef struct {
+    uint32_t position[MOUNTER_TITLE_ID_COUNT];
+    uint32_t recent_position;
+    bool duplicate;
+} RegistryMenu;
+
+/* A failed listing is never evidence that a tile disappeared. */
+bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu);
+
+/* NS command 904. Returns the raw result code; zero means success. */
+uint32_t registryTouchApplication(uint64_t title_id);
 
 /* Writes the three NCAs through the NCM placeholder flow, sets and commits
  * the content meta, then pushes the NS application record. Tries SdCard

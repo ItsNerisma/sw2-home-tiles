@@ -6,7 +6,7 @@ MANAGER := $(BUILD)/sw2-tile-manager
 MANAGER_VERSION := 1.0.0
 MANAGER_ICON := src/manager/icon.jpg
 MANAGER_CATALOG_SRC := src/manager/catalog.c src/mounter/nso.c \
-    src/shared/title_files.c
+    src/shared/title_files.c src/shared/tile_order.c
 MANAGER_UI_SRC := src/manager/ui.c src/manager/icons.c src/mounter/nro.c \
     src/mounter/default_icon.c $(MANAGER_CATALOG_SRC)
 MANAGER_SRC := src/manager/main.c $(MANAGER_UI_SRC)

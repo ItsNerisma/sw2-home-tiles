@@ -1,4 +1,4 @@
-/* Shows or hides HOME tiles. This file only connects the app to the console:
+/* This file only connects the app to the console:
  * see catalog.c for the files the plugin reads, and ui.c for the screen. */
 #include <stdio.h>
 #include <switch.h>
@@ -40,13 +40,19 @@ static void announce(App* app, const char* title, const char* text,
 }
 
 static void toggleSelected(App* app) {
-    if (g_catalog.count == 0) {
+    const Tile* tile = uiCurrentTile(&app->ui);
+    if (!tile) {
         return;
     }
-    const Tile* tile = &g_catalog.tiles[app->ui.selected];
-    const bool hide = !tile->hidden;
     static char title[NRO_TITLE_NAME_MAX + 32];
-    if (catalogSetHidden(&g_catalog, app->ui.selected, hide)) {
+    if (tile->is_self) {
+        announce(app, "Home Tiles", "This app cannot hide its own tile.",
+                 NotifyType_Warning);
+        return;
+    }
+    const size_t index = (size_t)(tile - g_catalog.tiles);
+    const bool hide = !tile->hidden;
+    if (catalogSetHidden(&g_catalog, index, hide)) {
         (void)snprintf(title, sizeof(title), "%s %s", tile->name,
                        hide ? "hidden" : "shown");
         announce(app, title, "HOME updates within about 5 seconds.",
@@ -55,6 +61,31 @@ static void toggleSelected(App* app) {
         (void)snprintf(title, sizeof(title), "%s not changed", tile->name);
         announce(app, title, "The SD card could not be read or written.",
                  NotifyType_Error);
+    }
+}
+
+static void setOrderOptions(App* app, bool enabled, bool recent_first) {
+    if (!catalogSetOrderOptions(&g_catalog, enabled, recent_first)) {
+        announce(app, "Setting not saved", "Could not read or write order.txt.",
+                 NotifyType_Error);
+        return;
+    }
+    app->ui.message = NULL;
+}
+
+static void validateMove(App* app) {
+    Ui* ui = &app->ui;
+    if (ui->selected == ui->move_origin) {
+        uiStopMove(ui);
+        return;
+    }
+    if (catalogSaveOrder(&g_catalog)) {
+        uiStopMove(ui);
+        announce(app, "Tile order saved",
+                 "The plugin will apply it to HOME.", NotifyType_Success);
+    } else {
+        announce(app, "Tile order not saved",
+                 "The SD card could not be written.", NotifyType_Error);
     }
 }
 
@@ -80,18 +111,46 @@ static void run(App* app, Framebuffer* framebuffer) {
                               (HidNpadButton_AnyLeft | HidNpadButton_AnyRight |
                                HidNpadButton_AnyUp | HidNpadButton_AnyDown));
         const u64 moves = pressed | padRepeaterGetButtons(&app->repeater);
+        const int dx = !!(moves & HidNpadButton_AnyRight) -
+                       !!(moves & HidNpadButton_AnyLeft);
+        const int dy = !!(moves & HidNpadButton_AnyDown) -
+                       !!(moves & HidNpadButton_AnyUp);
+        Ui* ui = &app->ui;
+        if (ui->moving) {
+            if (pressed & (HidNpadButton_X | HidNpadButton_A)) {
+                validateMove(app);
+            } else if (pressed & HidNpadButton_B) {
+                uiCancelMove(ui, &g_catalog);
+                ui->message = NULL;
+            } else if (dx || dy) {
+                uiMoveGrabbed(ui, &g_catalog, dx, dy);
+            }
+            changed = (pressed != 0 || dx != 0 || dy != 0);
+            continue;
+        }
         if (pressed & HidNpadButton_B) {
             return;
         }
         if (pressed & HidNpadButton_A) {
             toggleSelected(app);
+            changed = true;
+        } else if ((pressed & HidNpadButton_Minus) && g_catalog.count > 0) {
+            setOrderOptions(app, !g_catalog.order_enabled, g_catalog.recent_first);
+            changed = true;
+        } else if ((pressed & HidNpadButton_Y) && g_catalog.order_enabled) {
+            setOrderOptions(app, true, !g_catalog.recent_first);
+            changed = true;
+        } else if ((pressed & HidNpadButton_X) && g_catalog.order_enabled &&
+                   g_catalog.count > 0) {
+            ui->message = NULL;
+            uiStartMove(ui);
+            changed = true;
+        } else if (dx || dy) {
+            uiMove(ui, dx, dy);
+            changed = true;
+        } else {
+            changed = false;
         }
-        uiMove(&app->ui,
-               !!(moves & HidNpadButton_AnyRight) -
-                   !!(moves & HidNpadButton_AnyLeft),
-               !!(moves & HidNpadButton_AnyDown) -
-                   !!(moves & HidNpadButton_AnyUp));
-        changed = moves != 0;
     }
 }
 
@@ -123,7 +182,7 @@ int main(int argc, char** argv) {
     app.ui.catalog = &g_catalog;
     if (!catalogLoad(&g_catalog, argc > 0 ? argv[0] : NULL) &&
         g_catalog.count > 0) {
-        app.ui.message = "Some files on the SD card could not be read.";
+        app.ui.message = "Some files or the tile order could not be read.";
     }
     if (!openFonts()) {
         return 1;

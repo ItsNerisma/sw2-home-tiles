@@ -65,11 +65,15 @@ static void testList(void) {
     writeText("switch/noname.nro", "x");
     writeText("switch/module.nso", "not an application");
     assert(catalogLoad(&g_catalog, "sdmc:/switch/OWN.nro"));
-    assert(g_catalog.count == 4);
+    assert(g_catalog.count == 5);
     assert(strcmp(g_catalog.tiles[0].name, "app one") == 0);
     assert(strcmp(g_catalog.tiles[1].name, "App Two") == 0);
-    assert(strcmp(g_catalog.tiles[2].name, "noname") == 0);
-    assert(strcmp(g_catalog.tiles[3].name, "Zed") == 0);
+    assert(strcmp(g_catalog.tiles[2].name, "Manager") == 0 &&
+           g_catalog.tiles[2].is_self);
+    assert(strcmp(g_catalog.tiles[3].name, "noname") == 0);
+    assert(strcmp(g_catalog.tiles[4].name, "Zed") == 0);
+    assert(!catalogSetHidden(&g_catalog, 2, true) &&
+           !g_catalog.tiles[2].hidden);
     printf("[PASS] list: names, missing files, own tile, system modules\n");
 }
 
@@ -143,6 +147,76 @@ static void testFailures(void) {
     printf("[PASS] SD card failures\n");
 }
 
+static void testOrder(void) {
+    assert(catalogLoad(&g_catalog, NULL));
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        assert(g_catalog.order[i] == i);
+    }
+    assert(g_catalog.unmatched_count == 0 && !g_catalog.order_enabled);
+    assert(g_catalog.recent_first);
+    assert(catalogSetOrderOptions(&g_catalog, true, g_catalog.recent_first));
+    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        assert(g_catalog.order[i] == i);
+    }
+
+    writeText(MOUNTER_DIR "/order.txt",
+              "\xef\xbb\xbf# test\r\nposition=before\r\n"
+              "ZED.nro\na/app.nro\nb/app.nro\ngone.nro\n");
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(g_catalog.count == 5 && g_catalog.unmatched_count == 1);
+    assert(!g_catalog.recent_first);
+    assert(strcmp(g_catalog.unmatched[0], "gone.nro") == 0);
+    const size_t expected[] = {3, 2, 4, 0, 1};
+    for (size_t i = 0; i < 5; i++) {
+        assert(g_catalog.order[i] == expected[i]);
+    }
+    assert(catalogSetHidden(&g_catalog, indexOf("/switch/noname.nro"), true));
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(isHidden("/switch/noname.nro"));
+    assert(catalogMoveTile(&g_catalog, 0, 2));
+    const size_t moved[] = {2, 4, 3, 0, 1};
+    for (size_t i = 0; i < 5; i++) {
+        assert(g_catalog.order[i] == moved[i]);
+    }
+    assert(catalogSaveOrder(&g_catalog));
+    expectText(MOUNTER_DIR "/order.txt",
+               "# Managed by sw2-home-tiles. Each line is a homebrew before "
+               "the games.\n"
+               "position=before\n\n"
+               "own.nro\nzed.nro\nnoname.nro\na/app.nro\nb/app.nro\n"
+               "gone.nro\n");
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(g_catalog.unmatched_count == 1 &&
+           strcmp(g_catalog.unmatched[0], "gone.nro") == 0);
+    assert(isHidden("/switch/noname.nro"));
+    for (size_t i = 0; i < 5; i++) {
+        assert(g_catalog.order[i] == moved[i]);
+    }
+    printf("[PASS] order: new first, insertion, hidden tiles and absent entries\n");
+
+    writeText(MOUNTER_DIR "/order.txt", "zed.nro\ngone.nro\nown.nro\n");
+    assert(catalogLoad(&g_catalog, NULL));
+    assert(g_catalog.recent_first && g_catalog.order_enabled);
+    assert(catalogSetOrderOptions(&g_catalog, false, true));
+    assert(catalogLoad(&g_catalog, NULL) && !g_catalog.order_enabled);
+    assert(g_catalog.recent_first && g_catalog.unmatched_count == 1);
+    assert(catalogSetOrderOptions(&g_catalog, true, g_catalog.recent_first));
+    expectText(MOUNTER_DIR "/order.txt",
+               "# Managed by sw2-home-tiles. Each line is a homebrew before "
+               "the games.\nposition=after_recent\n\nzed.nro\ngone.nro\nown.nro\n");
+    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+    assert(catalogMoveTile(&g_catalog, 1, 0) && catalogSaveOrder(&g_catalog));
+    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+    assert(catalogSetOrderOptions(&g_catalog, true, false));
+    assert(catalogLoad(&g_catalog, NULL) && !g_catalog.recent_first);
+    writeText(MOUNTER_DIR "/order.txt", "position=unknown\n");
+    assert(!catalogSetOrderOptions(&g_catalog, true, true));
+    assert(!g_catalog.recent_first);
+    expectText(MOUNTER_DIR "/order.txt", "position=unknown\n");
+    printf("[PASS] last app first: toggle, move, reload and invalid order\n");
+}
+
 int main(void) {
     char root[] = "/tmp/home-tiles-manager.XXXXXX";
     assert(mkdtemp(root) && chdir(root) == 0);
@@ -156,5 +230,6 @@ int main(void) {
     testHiddenList();
     testSharedName();
     testFailures();
+    testOrder();
     return 0;
 }
