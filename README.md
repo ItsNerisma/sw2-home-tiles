@@ -78,7 +78,7 @@ You can update Home Tiles from the companion, with the console online:
 
 Nothing is replaced if a download fails. The previous plugin stays next to the new one as `sw2-home-tiles.nso.bak`, and is put back if the new one does not start. If a later crash leaves you without tiles, rename it to `sw2-home-tiles.nso` yourself.
 
-Version 0.4.0 and older cannot do this: [copy the new files](#install) by hand once.
+Version 0.3.0 and older cannot do this: [copy the new files](#install) by hand once.
 
 ---
 
