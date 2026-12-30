@@ -12,3 +12,7 @@
  * it; the pixels then stay valid until the app exits, so always pass the same
  * catalog. Returns NULL when memory is short. */
 const uint32_t* iconGet(const Catalog* catalog, size_t index);
+
+/* Call when the tile at index leaves the catalog, so that the following tiles
+ * keep their icons. */
+void iconRemove(size_t index);

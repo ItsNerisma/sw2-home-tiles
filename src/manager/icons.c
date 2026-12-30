@@ -1,6 +1,7 @@
 #include "manager/icons.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -89,4 +90,13 @@ const uint32_t* iconGet(const Catalog* catalog, size_t index) {
         g_icons[index] = g_default_icon;
     }
     return g_icons[index];
+}
+
+void iconRemove(size_t index) {
+    if (g_icons[index] != g_default_icon) {
+        free(g_icons[index]);
+    }
+    memmove(&g_icons[index], &g_icons[index + 1],
+            (MOUNTER_TITLE_ID_COUNT - index - 1) * sizeof(g_icons[0]));
+    g_icons[MOUNTER_TITLE_ID_COUNT - 1] = NULL;
 }

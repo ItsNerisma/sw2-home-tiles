@@ -19,6 +19,7 @@ typedef struct {
     const char* message; /* At the bottom of the screen, or NULL. */
     bool moving;         /* The selected tile is being moved. */
     size_t move_origin;  /* Display slot before the tile was grabbed. */
+    bool confirming_delete; /* Asks before deleting the selected app. */
 } Ui;
 
 /* Adds a font, whose data must stay valid. A character comes from the first
@@ -35,6 +36,10 @@ void uiMoveGrabbed(Ui* ui, Catalog* catalog, int columns, int rows);
 void uiStopMove(Ui* ui);
 void uiCancelMove(Ui* ui, Catalog* catalog);
 const Tile* uiCurrentTile(const Ui* ui);
+
+/* Keeps the selection and the scroll on the grid after a tile leaves the
+ * catalog. */
+void uiTileRemoved(Ui* ui);
 
 /* Draws everything, as opaque RGBA8 pixels stored row by row. */
 void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px);

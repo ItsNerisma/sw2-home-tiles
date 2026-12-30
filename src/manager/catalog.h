@@ -43,6 +43,14 @@ bool catalogLoad(Catalog* catalog, const char* own_path);
  * written. `hidden` always matches the SD card afterwards. */
 bool catalogSetHidden(Catalog* catalog, size_t index, bool hidden);
 
+/* Deletes the file of one tile and removes the tile from the catalog, which
+ * moves the following ones down by one index. Other files in its folder are
+ * kept; a subfolder of /switch left empty is removed. A file that is already
+ * missing counts as deleted. Returns false, and changes nothing, for the app's
+ * own tile, a file outside /switch and its direct subfolders, or a file that
+ * cannot be deleted. */
+bool catalogDelete(Catalog* catalog, size_t index);
+
 /* Moves one display slot and shifts the tiles between the two positions. */
 bool catalogMoveTile(Catalog* catalog, size_t from_slot, size_t to_slot);
 

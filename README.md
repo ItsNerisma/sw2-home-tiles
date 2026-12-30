@@ -10,7 +10,7 @@
 
 </div>
 
-This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile. Use the optional companion to hide, show or reorder tiles.
+This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile. Use the optional companion to hide, show or reorder tiles, or to delete an app.
 
 ![Switch 2 HOME Menu with the tiles of two homebrew, WebFile Manager and Home Tiles](docs/home-menu.jpg)
 
@@ -44,8 +44,9 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. Th
 | Hide a tile | Press A on it in the companion, or delete it from the HOME Menu. |
 | Show a hidden tile | Press A on it in the companion. |
 | Remove a tile | Close the app and move its file out of `/switch`. |
+| Delete an app | Press + on it in the companion, then A to confirm. |
 
-HOME updates within a few seconds. Hiding a tile never deletes the app's file. Without the companion, remove the tile's marker from `/switch/sw2-home-tiles/config/hidden/` to show it again. Older `hidden.txt` lists still work.
+HOME updates within a few seconds. Hiding a tile never deletes the app's file. Deleting an app removes its file for good but keeps the other files in its folder, such as saves and settings; a folder left empty is removed. Without the companion, remove the tile's marker from `/switch/sw2-home-tiles/config/hidden/` to show it again. Older `hidden.txt` lists still work.
 
 ---
 

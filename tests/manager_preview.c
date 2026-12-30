@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
         uiStartMove(&ui);
         uiMoveGrabbed(&ui, &catalog, 1, 0);
     }
+    ui.confirming_delete = mode && strcmp(mode, "delete") == 0;
     uiDraw(&ui, pixels, UI_WIDTH_PX);
     fprintf(out, "P6 %d %d 255\n", UI_WIDTH_PX, UI_HEIGHT_PX);
     for (size_t i = 0; i < UI_WIDTH_PX * UI_HEIGHT_PX; i++) {

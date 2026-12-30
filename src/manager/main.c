@@ -4,6 +4,7 @@
 #include <switch.h>
 
 #include "manager/catalog.h"
+#include "manager/icons.h"
 #include "manager/ui.h"
 #include "notify.h"
 
@@ -64,6 +65,41 @@ static void toggleSelected(App* app) {
     }
 }
 
+static void askDelete(App* app) {
+    const Tile* tile = uiCurrentTile(&app->ui);
+    if (!tile) {
+        return;
+    }
+    if (tile->is_self) {
+        announce(app, "Home Tiles", "This app cannot delete itself.",
+                 NotifyType_Warning);
+        return;
+    }
+    app->ui.message = NULL;
+    app->ui.confirming_delete = true;
+}
+
+static void deleteSelected(App* app) {
+    const Tile* tile = uiCurrentTile(&app->ui);
+    if (!tile) {
+        return;
+    }
+    static char title[NRO_TITLE_NAME_MAX + 32];
+    const size_t index = (size_t)(tile - g_catalog.tiles);
+    /* The name leaves the catalog with the tile. */
+    (void)snprintf(title, sizeof(title), "%s deleted", tile->name);
+    if (catalogDelete(&g_catalog, index)) {
+        iconRemove(index);
+        uiTileRemoved(&app->ui);
+        announce(app, title, "HOME updates within about 5 seconds.",
+                 NotifyType_Plain);
+    } else {
+        (void)snprintf(title, sizeof(title), "%s not deleted", tile->name);
+        announce(app, title, "Its file could not be removed from the SD card.",
+                 NotifyType_Error);
+    }
+}
+
 static void setOrderOptions(App* app, bool enabled, bool recent_first) {
     if (!catalogSetOrderOptions(&g_catalog, enabled, recent_first)) {
         announce(app, "Setting not saved", "Could not read or write order.txt.",
@@ -116,6 +152,17 @@ static void run(App* app, Framebuffer* framebuffer) {
         const int dy = !!(moves & HidNpadButton_AnyDown) -
                        !!(moves & HidNpadButton_AnyUp);
         Ui* ui = &app->ui;
+        if (ui->confirming_delete) {
+            changed = (pressed & (HidNpadButton_A | HidNpadButton_B)) != 0;
+            if (changed) {
+                ui->confirming_delete = false;
+                /* B wins when both are pressed. */
+                if (!(pressed & HidNpadButton_B)) {
+                    deleteSelected(app);
+                }
+            }
+            continue;
+        }
         if (ui->moving) {
             if (pressed & (HidNpadButton_X | HidNpadButton_A)) {
                 validateMove(app);
@@ -133,6 +180,9 @@ static void run(App* app, Framebuffer* framebuffer) {
         }
         if (pressed & HidNpadButton_A) {
             toggleSelected(app);
+            changed = true;
+        } else if (pressed & HidNpadButton_Plus) {
+            askDelete(app);
             changed = true;
         } else if ((pressed & HidNpadButton_Minus) && g_catalog.count > 0) {
             setOrderOptions(app, !g_catalog.order_enabled, g_catalog.recent_first);

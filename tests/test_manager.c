@@ -217,6 +217,68 @@ static void testOrder(void) {
     printf("[PASS] last app first: toggle, move, reload and invalid order\n");
 }
 
+static void testDelete(void) {
+    assert(mkdir("switch/keep", 0700) == 0 && mkdir("switch/solo", 0700) == 0);
+    writeText(MOUNTER_IDS_PATH,
+              "0400f00000000000\t/switch/zed.nro\tZed\t\n"
+              "0400f00000002000\t/switch/keep/keep.nro\tKeep\t\n"
+              "0400f00000004000\t/switch/solo/solo.nro\tSolo\t\n"
+              "0400f00000006000\t/switch/own.nro\tManager\t\n"
+              "0400f00000008000\t/outside.nro\tOutside\t\n");
+    writeText("switch/keep/keep.nro", "x");
+    writeText("switch/keep/save.dat", "x");
+    writeText("switch/solo/solo.nro", "x");
+    writeText("outside.nro", "x");
+    assert(unlink(MOUNTER_DIR "/order.txt") == 0);
+    assert(catalogLoad(&g_catalog, "sdmc:/switch/own.nro"));
+    assert(g_catalog.count == 5);
+
+    assert(!catalogDelete(&g_catalog, g_catalog.count));
+    assert(!catalogDelete(&g_catalog, indexOf("/switch/own.nro")));
+    assert(!catalogDelete(&g_catalog, indexOf("/outside.nro")));
+    assert(access("switch/own.nro", F_OK) == 0);
+    assert(access("outside.nro", F_OK) == 0);
+
+    /* A file that cannot be deleted leaves the tile and its state. */
+    const char* marker = MOUNTER_HIDDEN_DIR "/0400f00000000000";
+    assert(setHidden("/switch/zed.nro", true));
+    assert(unlink("switch/zed.nro") == 0 && mkdir("switch/zed.nro", 0700) == 0);
+    assert(!catalogDelete(&g_catalog, indexOf("/switch/zed.nro")));
+    assert(g_catalog.count == 5 && access(marker, F_OK) == 0);
+    assert(rmdir("switch/zed.nro") == 0);
+    writeText("switch/zed.nro", "x");
+
+    /* The order keeps naming the remaining tiles. */
+    assert(catalogMoveTile(&g_catalog, indexOf("/switch/zed.nro"), 0));
+    assert(catalogDelete(&g_catalog, indexOf("/switch/zed.nro")));
+    assert(access("switch/zed.nro", F_OK) != 0 && access(marker, F_OK) != 0);
+    assert(g_catalog.count == 4);
+    const char* left[] = {"/switch/keep/keep.nro", "/switch/own.nro",
+                          "/outside.nro", "/switch/solo/solo.nro"};
+    for (size_t i = 0; i < 4; i++) {
+        assert(strcmp(g_catalog.tiles[i].path, left[i]) == 0);
+    }
+    const size_t slots[] = {0, 1, 2, 3};
+    for (size_t i = 0; i < 4; i++) {
+        assert(g_catalog.order[i] == slots[i]);
+    }
+    printf("[PASS] delete: refusals, failure, hidden marker and order\n");
+
+    assert(catalogDelete(&g_catalog, indexOf("/switch/keep/keep.nro")));
+    assert(access("switch/keep/keep.nro", F_OK) != 0);
+    assert(access("switch/keep/save.dat", F_OK) == 0);
+    assert(catalogDelete(&g_catalog, indexOf("/switch/solo/solo.nro")));
+    assert(access("switch/solo", F_OK) != 0);
+    assert(catalogLoad(&g_catalog, NULL) && g_catalog.count == 2);
+    printf("[PASS] delete: other files stay, an empty folder goes\n");
+
+    /* Removed by another program since the list was read. */
+    assert(unlink("switch/own.nro") == 0);
+    assert(catalogDelete(&g_catalog, indexOf("/switch/own.nro")));
+    assert(g_catalog.count == 1 && g_catalog.order[0] == 0);
+    printf("[PASS] delete: a missing file counts as deleted\n");
+}
+
 int main(void) {
     char root[] = "/tmp/home-tiles-manager.XXXXXX";
     assert(mkdtemp(root) && chdir(root) == 0);
@@ -231,5 +293,6 @@ int main(void) {
     testSharedName();
     testFailures();
     testOrder();
+    testDelete();
     return 0;
 }

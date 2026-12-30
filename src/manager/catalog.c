@@ -236,6 +236,74 @@ bool catalogSetHidden(Catalog* catalog, size_t index, bool hidden) {
     return readHidden(catalog) && ok && tile->hidden == hidden;
 }
 
+/* Deleting an app */
+
+/* ids.txt can be edited by hand. Never delete a file from a folder that the
+ * plugin does not scan. */
+static bool inScannedFolder(const char* path) {
+    if (strncasecmp(path, "/switch/", 8) != 0) {
+        return false;
+    }
+    const char* rest = path + 8;
+    const char* slash = strchr(rest, '/');
+    return !slash || (!strchr(slash + 1, '/') && strncmp(rest, "../", 3) != 0);
+}
+
+/* rmdir leaves a folder that still has files, such as saves or settings. */
+static void removeFolderIfEmpty(const char* sd_path) {
+    const int length = (int)(baseName(sd_path) - sd_path) - 1;
+    char folder[NRO_TITLE_FS_PATH_MAX];
+    const int written = snprintf(folder, sizeof(folder), "%s%.*s",
+                                 MOUNTER_SD_PREFIX, length, sd_path);
+    if (written > 0 && written < (int)sizeof(folder)) {
+        (void)rmdir(folder);
+    }
+}
+
+/* Without this, the same app copied back would still be hidden. Markers and
+ * hidden.txt lines that name a file stay: they may hide other apps too. */
+static void removeIdMarker(const Tile* tile) {
+    char id[17];
+    char path[NRO_TITLE_FS_PATH_MAX];
+    titleIdFormat(tile->title_id, id);
+    if (markerPath(path, id)) {
+        (void)unlink(path);
+    }
+}
+
+static void dropTile(Catalog* catalog, size_t index) {
+    size_t slots = 0;
+    for (size_t i = 0; i < catalog->count; i++) {
+        const size_t tile = catalog->order[i];
+        if (tile != index) {
+            catalog->order[slots++] = tile > index ? tile - 1 : tile;
+        }
+    }
+    memmove(&catalog->tiles[index], &catalog->tiles[index + 1],
+            (catalog->count - index - 1) * sizeof(catalog->tiles[0]));
+    catalog->count = slots;
+}
+
+bool catalogDelete(Catalog* catalog, size_t index) {
+    if (index >= catalog->count) {
+        return false;
+    }
+    const Tile* tile = &catalog->tiles[index];
+    char path[NRO_TITLE_FS_PATH_MAX];
+    if (tile->is_self || !inScannedFolder(tile->path) ||
+        !titlePathToFs(tile->path, path, sizeof(path)) ||
+        (unlink(path) != 0 && errno != ENOENT)) {
+        return false;
+    }
+    removeIdMarker(tile);
+    if (strchr(tile->path + 8, '/')) {
+        removeFolderIfEmpty(tile->path);
+    }
+    (void)commitSd();
+    dropTile(catalog, index);
+    return true;
+}
+
 /* Listing the tiles */
 
 static bool canBeTile(const char* path) {

@@ -29,6 +29,9 @@
 #define FRAME_THICKNESS 4
 #define SCROLL_LEFT 1236
 #define SCROLL_HEIGHT (FOOTER_LINE_TOP - 24 - GRID_TOP)
+#define DIALOG_WIDTH 820
+#define DIALOG_HEIGHT 270
+#define DIALOG_PADDING 40
 
 /* 0xRRGGBB */
 
@@ -38,6 +41,7 @@
 #define DIM_TEXT 0x999999
 #define ACCENT 0x19D3E0
 #define MOVING 0xFFD45C
+#define DANGER 0xFF6B6B
 
 typedef struct {
     uint32_t* pixels;
@@ -140,6 +144,23 @@ void uiCancelMove(Ui* ui, Catalog* catalog) {
     ui->moving = false;
 }
 
+void uiTileRemoved(Ui* ui) {
+    const size_t count = itemCount(ui);
+    if (count == 0) {
+        ui->selected = 0;
+        ui->first_row = 0;
+        return;
+    }
+    if (ui->selected >= count) {
+        ui->selected = count - 1;
+    }
+    const size_t rows = (count - 1) / COLUMN_COUNT + 1;
+    const size_t last_first_row = rows > ROW_COUNT ? rows - ROW_COUNT : 0;
+    if (ui->first_row > last_first_row) {
+        ui->first_row = last_first_row;
+    }
+    scrollToSelection(ui);
+}
 
 /* Shapes */
 
@@ -169,6 +190,16 @@ static void drawBox(const Canvas* canvas, int left, int top, int width,
         uint32_t* row = canvas->pixels + (size_t)y * canvas->stride_px;
         for (int x = left; x < left + width; x++) {
             row[x] = color;
+        }
+    }
+}
+
+static void dimScreen(const Canvas* canvas) {
+    for (int y = 0; y < UI_HEIGHT_PX; y++) {
+        uint32_t* row = canvas->pixels + (size_t)y * canvas->stride_px;
+        for (int x = 0; x < UI_WIDTH_PX; x++) {
+            /* Halves each color byte; the alpha byte, last, stays opaque. */
+            row[x] = (row[x] >> 1 & 0x007F7F7Fu) | 0xFF000000u;
         }
     }
 }
@@ -431,7 +462,7 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
 
 /* Draws a button and its label, ending at right. Returns where it starts. */
 static int drawButton(const Canvas* canvas, const char* key, const char* label,
-                      int right) {
+                      int right, int middle) {
     const int text_left = right - (int)measureText(label, 18);
     const int key_width = (int)measureText(key, 17);
     int radius = key_width / 2 + 7;
@@ -439,9 +470,9 @@ static int drawButton(const Canvas* canvas, const char* key, const char* label,
         radius = 13;
     }
     const int center = text_left - 12 - radius;
-    drawText(canvas, label, (float)text_left, FOOTER_MIDDLE, 18, TEXT);
-    drawDisc(canvas, center, FOOTER_MIDDLE, radius, TEXT);
-    drawCentered(canvas, key, center, FOOTER_MIDDLE, 17, 2 * radius, BACKGROUND);
+    drawText(canvas, label, (float)text_left, middle, 18, TEXT);
+    drawDisc(canvas, center, middle, radius, TEXT);
+    drawCentered(canvas, key, center, middle, 17, 2 * radius, BACKGROUND);
     return center - radius;
 }
 
@@ -453,8 +484,8 @@ static void drawFooter(const Ui* ui, const Canvas* canvas) {
     const char* note = ui->message;
     uint32_t note_color = DIM_TEXT;
     if (ui->moving) {
-        left = drawButton(canvas, "B", "Cancel", right);
-        left = drawButton(canvas, "X/A", "Place", left - 36);
+        left = drawButton(canvas, "B", "Cancel", right, FOOTER_MIDDLE);
+        left = drawButton(canvas, "X/A", "Place", left - 36, FOOTER_MIDDLE);
         if (!note) {
             const Tile* tile = uiCurrentTile(ui);
             (void)snprintf(moving, sizeof(moving), "Moving %s",
@@ -463,20 +494,47 @@ static void drawFooter(const Ui* ui, const Canvas* canvas) {
             note_color = MOVING;
         }
     } else {
-        left = drawButton(canvas, "B", "Exit", right);
+        left = drawButton(canvas, "B", "Exit", right, FOOTER_MIDDLE);
         const Tile* current = uiCurrentTile(ui);
         if (current && !current->is_self) {
             left = drawButton(canvas, "A", current->hidden ? "Show" : "Hide",
-                              left - 36);
+                              left - 36, FOOTER_MIDDLE);
         }
         if (ui->catalog->count > 0 && ui->catalog->order_enabled) {
-            left = drawButton(canvas, "X", "Move", left - 36);
+            left = drawButton(canvas, "X", "Move", left - 36, FOOTER_MIDDLE);
+        }
+        if (current && !current->is_self) {
+            left = drawButton(canvas, "+", "Delete", left - 36, FOOTER_MIDDLE);
         }
     }
     const int width = left - 30 - MARGIN;
     if (note && width > 60) {
         drawLeft(canvas, note, MARGIN, FOOTER_MIDDLE, 18, width, note_color);
     }
+}
+
+static void drawDeleteDialog(const Canvas* canvas, const Tile* tile) {
+    const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2;
+    const int top = (UI_HEIGHT_PX - DIALOG_HEIGHT) / 2;
+    const int center = UI_WIDTH_PX / 2;
+    const int width = DIALOG_WIDTH - 2 * DIALOG_PADDING;
+    dimScreen(canvas);
+    drawBox(canvas, left, top, DIALOG_WIDTH, DIALOG_HEIGHT, BACKGROUND);
+    drawBox(canvas, left, top, DIALOG_WIDTH, 4, DANGER);
+    char title[NRO_TITLE_NAME_MAX + 16];
+    (void)snprintf(title, sizeof(title), "Delete %s?", tile->name);
+    drawCentered(canvas, title, center, top + 48, 26, width, TEXT);
+    drawCentered(canvas, tile->path, center, top + 88, 18, width, DIM_TEXT);
+    drawCentered(canvas,
+                 "The file is removed from the SD card. This cannot be undone.",
+                 center, top + 134, 18, width, TEXT);
+    drawCentered(canvas,
+                 "Other files in its folder, such as saves and settings, stay.",
+                 center, top + 162, 18, width, TEXT);
+    const int cancel = drawButton(canvas, "B", "Cancel",
+                                  left + DIALOG_WIDTH - DIALOG_PADDING,
+                                  top + 224);
+    drawButton(canvas, "A", "Delete", cancel - 36, top + 224);
 }
 
 void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
@@ -488,4 +546,8 @@ void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
     drawHeader(&canvas, ui);
     drawGrid(ui, &canvas);
     drawFooter(ui, &canvas);
+    const Tile* tile = uiCurrentTile(ui);
+    if (ui->confirming_delete && tile) {
+        drawDeleteDialog(&canvas, tile);
+    }
 }
