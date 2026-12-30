@@ -642,6 +642,7 @@ static void testNcaBuild(void) {
     assert(control_files[0].size == 0x4000u);
     assert(memcmp(control_files[0].data, "My Homebrew", 11u) == 0);
     assert(memcmp(control_files[0].data + 0x200u, "Tester", 6u) == 0);
+    assert(control_files[0].data[0x3025u] == 0u);
     assert(readLe64(control_files[0].data + 0x3038u) == tid);
     assert(memcmp(control_files[0].data + 0x3060u, "1.2.3", 5u) == 0);
     assert(control_files[1].size == default_icon_jpeg_len);

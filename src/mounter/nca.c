@@ -530,7 +530,9 @@ static bool buildNacp(uint64_t title_id, const char* name, const char* author,
         memcpy(out + base, name_ptr, name_len);
         memcpy(out + base + 0x200u, author_ptr, author_len);
     }
-    out[0x3025u] = 1u; /* StartupUserAccount: Required */
+    /* StartupUserAccount: None. HOME launches the tile without asking for a
+     * user, so the program gets no preselected user. */
+    out[0x3025u] = 0u;
     writeLe32(out + 0x302Cu, 1u); /* SupportedLanguageFlag: American English */
     out[0x3035u] = 2u; /* VideoCapture: On */
     writeLe64(out + 0x3038u, title_id);

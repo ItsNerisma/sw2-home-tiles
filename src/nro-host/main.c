@@ -903,10 +903,11 @@ static int runNro(const char* initial_path, u64 program_id) {
     }
 }
 
-/* The Home Tile NACP declares a 1 MiB user save and a 1 MiB journal, which
- * gives a raw save image of 0x254000 bytes. The system creates this empty
- * Account save when the tile is launched; writing files does not change the
- * raw image size unless the NRO explicitly extends the save. */
+/* Tiles that asked for a user got an empty Account save at launch. Tiles no
+ * longer ask, but those saves can remain. The tile NACP declares a 1 MiB user
+ * save and a 1 MiB journal, which gives a raw save image of 0x254000 bytes;
+ * writing files does not change that size unless the NRO explicitly extends the
+ * save. */
 #define NRO_HOST_SAVE_IMAGE_BYTES 0x254000ull
 /* FS result returned when the automatically created save has no filesystem
  * yet (seen through the save API and the WebFile Manager on firmware 23.0.1). */
@@ -991,7 +992,7 @@ static bool ownSaveIsEmpty(Service* fs_root, const FsSaveDataInfo* info,
     return count == 0;
 }
 
-/* Removes only the empty Account save that launching this Home Tile created.
+/* Removes only an empty Account save left by launching this Home Tile.
  * The filters keep other users, types and especially every other title out of
  * reach; a save containing files or with another raw size is kept. */
 static void cleanupOwnSaveData(Handle fs_root, u64 program_id) {
