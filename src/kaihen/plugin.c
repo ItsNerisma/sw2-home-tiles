@@ -212,7 +212,10 @@ static Result runService(Handle ready, Handle control) {
     return R_FAILED(rc) ? rc : stop;
 }
 
-int main(void) {
+/* kaiHEN 1.0.0 starts plugins on an 8 KiB main stack, too small for the FS
+ * patch and catalog scans. pluginRunWithStack moves them to its worker stack. */
+static int pluginMain(void* context) {
+    (void)context;
     Handle ready, control;
     Result rc = pluginRuntimeInitializeWithService(&ready, &control);
     if (R_FAILED(rc)) {
@@ -232,4 +235,8 @@ int main(void) {
     }
     pluginRuntimeExit();
     return R_SUCCEEDED(rc) ? 0 : 2;
+}
+
+int main(void) {
+    return pluginRunWithStack(pluginMain, NULL, 0);
 }
