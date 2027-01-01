@@ -55,17 +55,25 @@ HOME updates within a few seconds. Hiding a tile never deletes the app's file. D
 
 ### Tile order
 
-HOME keeps its usual order until you turn on **Custom order** in the companion.
+HOME keeps its usual order until you move a tile in the companion. Restarting the plugin or the console does not change that order. Homebrews and games share one list. Games can only be moved: the companion never hides or deletes them.
 
-| Button | Action |
+To move a tile, press **X**, move it with the D-pad or stick, then press **A** to save or **B** to cancel. **ZL** and **ZR** send it to the start or the end. Saving turns on **Custom order**.
+
+The companion shows 12 tiles per screen, as many as the HOME row. The next ones are in All Software on HOME. Hidden tiles come last.
+
+Press **−** for the settings:
+
+| Setting | Effect |
 | --- | --- |
-| **−** | Toggle **Custom order**. Turning it off keeps your saved layout. |
-| **X** | Pick up a tile. Move it with the D-pad or stick, then press **X** or **A** to save, or **B** to cancel. |
-| **Y** | Toggle **Last app first**. Turn it off for a fixed order. |
+| **Custom order** | HOME follows your list. Turning it off keeps the list and turns **Keep the last played tile first** back on. |
+| **Keep the last played tile first** | The app or game you just played stays in front, as on a standard HOME Menu, and the other tiles follow your list. When it is off, the tile goes back to its place in your list. On by default. |
+| **Reset the order** | Sorts the tiles by last played, turns off **Custom order** and forgets your list. Tiles that were never opened come last. |
 
-**Last app first** starts on. The last app or game the plugin saw running stays first, followed by your homebrew tiles, then the remaining games. The plugin forgets the last app on restart and can miss apps closed between scans.
+The plugin checks every five seconds, so it can miss an app that you close right after opening it.
 
-The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. New homebrews appear before those on the list. Hidden tiles keep their place when you show them again.
+The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. New homebrews and games appear before those on the list. Hidden tiles and uninstalled games keep their place for when they come back.
+
+A layout saved by version 0.4.0 or earlier lists only homebrews. They stay in front of the games until you move a tile and save. If **Custom order** was off, the first start after the update puts the games in front, because those versions did not save the order of HOME.
 
 ---
 
@@ -86,7 +94,11 @@ Version 0.3.0 and older cannot do this: [copy the new files](#install) by hand o
 
 **An app is missing.** Its file must be at most one folder below `/switch`. System modules are not supported.
 
-**No new tiles appear.** The plugin needs a compatible installed application to create them.
+**No new tiles appear.** Open the companion: the top of the screen says **Donor ready** or **No donor**. To create tiles, the plugin needs a Switch 2 donor once: a native Switch 2 game or app, installed or on a game card, or a compatible donor file from SeedSwap or sw2-nro-forwarder. A Switch 1 game or cartridge cannot serve as donor. Neither could the one Switch 2 Edition cartridge reported so far, *Zelda: Tears of the Kingdom*.
+
+Without a donor, install or insert a Switch 2 game, close any running app, the companion included, and wait on HOME. The plugin looks for a new donor every five seconds. If the companion still says **No donor** after a minute, restart the console with the game installed or inserted.
+
+The plugin saves the donor as `donor.npdm` and `codeinfo.bin` in `/switch/sw2-home-tiles/config/`. You can then remove the game, cartridge or file it came from. Keep these two files when you change SD card.
 
 **Tiles disappeared after a shutdown.** This is normal: they return when the plugin starts.
 
