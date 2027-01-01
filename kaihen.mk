@@ -1,8 +1,10 @@
-# Keep the plugin ABI and its headers together. The installed portlib can be
-# older than the HEN build that implements cooperative plugin shutdown.
-KAIHEN_REPO ?= HerXayah/okaihen
-KAIHEN_REV := f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb
-KAIHEN_SHA256 := 670b5218f6d15b7e87f3ffa74dc124963e066bb6663dd216f5b93ca3609022a5
+# The library of kaiHEN 1.0.0, pinned rather than taken from the installed
+# portlib: HEN only starts plugins whose library uses its startup protocol.
+# 1.0.0 uses version 2, and main uses version 3 since 0595f95, so moving this
+# revision past that commit drops support for 1.0.0.
+KAIHEN_REPO ?= ouncebrew/kaihen
+KAIHEN_REV := fc233a0618d8b3b5e1fbdfd3e2056612798c0f17
+KAIHEN_SHA256 := 193d9c0be9edf7640379fc9a6dd6ac642334c89f0781551d461ce877c83e069c
 KAIHEN_DEPS := $(BUILD)/deps/kaihen-$(KAIHEN_REV)
 KAIHEN_TARBALL_DIR := $(notdir $(KAIHEN_REPO))-$(KAIHEN_REV)
 KAIHEN_ARCHIVE ?= $(KAIHEN_DEPS).tar.gz

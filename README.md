@@ -21,7 +21,7 @@ This kaiHEN plugin gives each homebrew in your `switch` folder its own HOME tile
 
 ### Install
 
-You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) `main` build. The `20261201.1` release is too old.
+You need [kaiHEN 1.0.0](https://github.com/ouncebrew/kaihen/releases/tag/1.0.0). Older releases are too old, and `main` builds since 30 December 2026 refuse plugins made for 1.0.0.
 
 1. Download the files from the [latest release](https://github.com/ItsNerisma/sw2-home-tiles/releases/latest) and copy them to the SD card:
 
@@ -123,7 +123,7 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 | `make manager` | The companion, `build/sw2-tile-manager.nro` |
 | `make check test` | Syntax checks and host tests, which cannot verify HOME behavior on hardware |
 
-`make kaihen` downloads a pinned [okaihen](https://github.com/HerXayah/okaihen/tree/f4997d13dc85d13e5b2ba3d7ca7634497fa5dbdb) library.
+`make kaihen` downloads the plugin library of [kaiHEN 1.0.0](https://github.com/ouncebrew/kaihen/tree/1.0.0).
 
 To publish a release, set `VERSION` in the `Makefile`, build, and attach `sw2-home-tiles.nso` and `sw2-tile-manager.nro` to the tag `v<VERSION>`. Companions with a lower version offer to install it. Keep both file names: the companion looks for them.
 
