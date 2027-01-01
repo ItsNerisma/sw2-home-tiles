@@ -5,6 +5,7 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
+#define STBI_SUPPORT_ZLIB /* games.c reads compressed names with it. */
 #define STBI_NO_STDIO
 #define STBI_NO_FAILURE_STRINGS
 #define STBI_MAX_DIMENSIONS 1024
@@ -13,7 +14,7 @@
 #include "mounter/default_icon.h"
 #include "mounter/nro.h"
 
-static uint32_t* g_icons[MOUNTER_TITLE_ID_COUNT];
+static uint32_t* g_icons[CATALOG_MAX_TILES];
 static uint32_t* g_default_icon;
 
 /* Averages the source pixels that each target pixel covers. */
@@ -92,11 +93,22 @@ const uint32_t* iconGet(const Catalog* catalog, size_t index) {
     return g_icons[index];
 }
 
+void iconSet(size_t index, const uint8_t* jpeg, size_t size) {
+    uint32_t* icon = size > 0 ? decodeIcon(jpeg, size) : NULL;
+    if (!icon) {
+        return;
+    }
+    if (g_icons[index] != g_default_icon) {
+        free(g_icons[index]);
+    }
+    g_icons[index] = icon;
+}
+
 void iconRemove(size_t index) {
     if (g_icons[index] != g_default_icon) {
         free(g_icons[index]);
     }
     memmove(&g_icons[index], &g_icons[index + 1],
-            (MOUNTER_TITLE_ID_COUNT - index - 1) * sizeof(g_icons[0]));
-    g_icons[MOUNTER_TITLE_ID_COUNT - 1] = NULL;
+            (CATALOG_MAX_TILES - index - 1) * sizeof(g_icons[0]));
+    g_icons[CATALOG_MAX_TILES - 1] = NULL;
 }

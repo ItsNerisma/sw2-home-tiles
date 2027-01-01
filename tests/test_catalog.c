@@ -91,16 +91,22 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
     report->opened_mask = (uint8_t)(1u << REGISTRY_STORAGE_BUILTIN_USER);
     if (g_unreadable_id_set) {
         const int index = titleIdIndexFor(id_min, g_unreadable_id);
-        assert(index >= 0);
-        report->unreadable[index] = true;
-        report->occupied[index] = true;
+        if (index >= 0) {
+            report->unreadable[index] = true;
+            report->occupied[index] = true;
+        }
     }
-    memcpy(out, g_installed_records,
-           g_installed_record_count * sizeof(out[0]));
-    return g_installed_record_count;
+    size_t count = 0;
+    for (size_t i = 0; i < g_installed_record_count; i++) {
+        const uint64_t id = g_installed_records[i].title_id;
+        if (id >= id_min && id < id_max) {
+            out[count++] = g_installed_records[i];
+        }
+    }
+    return count;
 }
 
-bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
+bool registryListMenu(uint64_t base, RegistryMenu* menu) {
     g_menu_listings++;
     memset(menu, 0, sizeof(*menu));
     for (size_t i = 0; i < g_ns_order_count; i++) {
@@ -108,9 +114,9 @@ bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
         if (slot >= 0) {
             menu->duplicate |= menu->position[slot] != 0;
             menu->position[slot] = (uint32_t)i + 1;
-        }
-        if (g_ns_order[i] == recent_id) {
-            menu->recent_position = (uint32_t)i + 1;
+        } else {
+            menu->games[menu->game_count++] =
+                (RegistryGame){g_ns_order[i], (uint32_t)i + 1};
         }
     }
     return true;
@@ -1454,6 +1460,287 @@ static void testOrderDuringLaunch(void) {
     printf("[PASS] fixed and recent-first order during launch, exit and removal\n");
 }
 
+static void testOrderWithGames(void) {
+    resetFixture();
+    makeNroFileFs("/switch/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/beta.nro", "Beta", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t second = GAME_ID + 0x2000u;
+    const uint64_t third = GAME_ID + 0x4000u;
+    const size_t registered = g_register_count;
+    const uint64_t start[] = {alpha, beta, GAME_ID, second, third};
+    memcpy(g_ns_order, start, sizeof(start));
+    g_ns_order_count = 5;
+
+    // A list without games leaves them alone, as before they could be listed.
+    writeText(MOUNTER_DIR "/order.txt", "position=before\nbeta.nro\nalpha.nro\n");
+    pollOnce();
+    const uint64_t homebrews[] = {beta, alpha, GAME_ID, second, third};
+    assert(memcmp(g_ns_order, homebrews, sizeof(homebrews)) == 0);
+
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=before\n0100000000003000\nbeta.nro\n"
+              "0100000000005000\n0100000000001000\nalpha.nro\n");
+    pollOnce();
+    const uint64_t mixed[] = {second, beta, third, GAME_ID, alpha};
+    assert(memcmp(g_ns_order, mixed, sizeof(mixed)) == 0);
+    g_touch_count = 0;
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // HOME promotes the launched game, then the fixed order takes it back.
+    const uint64_t launched[] = {GAME_ID, second, beta, third, alpha};
+    memcpy(g_ns_order, launched, sizeof(launched));
+    homePoll(GAME_ID, true);
+    assert(memcmp(g_ns_order, mixed, sizeof(mixed)) == 0);
+    assert(g_touch_count == 3);
+
+    writeText(MOUNTER_DIR "/order.txt",
+              "0100000000003000\nbeta.nro\n"
+              "0100000000005000\n0100000000001000\nalpha.nro\n");
+    memcpy(g_ns_order, launched, sizeof(launched));
+    g_touch_count = 0;
+    homePoll(GAME_ID, true);
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // A game installed since the list was saved takes the first free place.
+    const uint64_t added = GAME_ID + 0x8000u;
+    const uint64_t with_new[] = {GAME_ID, second, beta, third, alpha, added};
+    memcpy(g_ns_order, with_new, sizeof(with_new));
+    g_ns_order_count = 6;
+    pollOnce();
+    const uint64_t new_second[] = {GAME_ID, added, second, beta, third, alpha};
+    assert(memcmp(g_ns_order, new_second, sizeof(new_second)) == 0);
+
+    // An uninstalled game leaves the order of the others.
+    const uint64_t removed[] = {GAME_ID, added, beta, third, alpha};
+    memcpy(g_ns_order, removed, sizeof(removed));
+    g_ns_order_count = 5;
+    g_touch_count = 0;
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // Games are only moved: never installed, removed or refreshed.
+    assert(g_register_count == registered && g_remove_count == 0);
+    homeStop(0);
+    for (size_t i = 0; i < g_retract_count; i++) {
+        assert(titleIdIndexFor(MOUNTER_TITLE_ID_BASE, g_retracted[i]) >= 0);
+    }
+    printf("[PASS] games and homebrews follow one list\n");
+}
+
+/* Restarts the plugin as the console sees it: the homebrews leave HOME, then
+ * come back in front of the games. */
+static void restartOnHome(const uint64_t* after, size_t count) {
+    homeStop(0);
+    memcpy(g_ns_order, after, count * sizeof(after[0]));
+    g_ns_order_count = count;
+    g_touch_count = 0;
+    assert(homeStart());
+}
+
+static void expectHome(const uint64_t* ids, size_t count) {
+    assert(g_ns_order_count == count);
+    assert(memcmp(g_ns_order, ids, count * sizeof(ids[0])) == 0);
+}
+
+static void testOrderAcrossRestart(void) {
+    resetFixture();
+    makeNroFileFs("/switch/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/beta.nro", "Beta", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t second = GAME_ID + 0x2000u;
+    const char* saved = MOUNTER_DIR "/last-order.txt";
+    const char* order = MOUNTER_DIR "/order.txt";
+    const uint64_t mine[] = {GAME_ID, beta, second, alpha};
+    const uint64_t back[] = {alpha, beta, GAME_ID, second};
+    memcpy(g_ns_order, mine, sizeof(mine));
+    g_ns_order_count = 4;
+    pollOnce();
+
+    // Custom order was never used.
+    restartOnHome(back, 4);
+    assert(access(saved, F_OK) != 0);
+    pollOnce();
+    expectHome(mine, 4);
+    const size_t touches = g_touch_count;
+    memcpy(g_ns_order, back, sizeof(back));
+    pollTwice();
+    assert(g_touch_count == touches); // HOME is free again afterwards.
+
+    // Custom order is off but keeps an old layout.
+    writeText(order, "enabled=off\nbeta.nro\nalpha.nro\n");
+    memcpy(g_ns_order, mine, sizeof(mine));
+    restartOnHome(back, 4);
+    pollOnce();
+    expectHome(mine, 4);
+
+    // Tiles can take several polls to return, and a second stop can come first.
+    const uint64_t partial[] = {beta, GAME_ID, second};
+    restartOnHome(partial, 3);
+    pollTwice();
+    assert(g_touch_count == 0);
+    restartOnHome(partial, 3);
+    pollOnce();
+    assert(g_touch_count == 0);
+    memcpy(g_ns_order, back, sizeof(back));
+    g_ns_order_count = 4;
+    pollOnce();
+    expectHome(mine, 4);
+
+    // A launch or an installation since the start stays in front.
+    const uint64_t added = GAME_ID + 0x8000u;
+    const uint64_t launched[] = {second, added, alpha, beta, GAME_ID};
+    restartOnHome(launched, 5);
+    homePoll(second, true);
+    const uint64_t kept[] = {second, added, GAME_ID, beta, alpha};
+    expectHome(kept, 5);
+
+    // A list from version 0.4.0 still decides, and the last app stays first.
+    writeText(order, "position=after_recent\nbeta.nro\nalpha.nro\n");
+    memcpy(g_ns_order, mine, sizeof(mine));
+    g_ns_order_count = 4;
+    homePoll(GAME_ID, true);
+    const uint64_t listed[] = {GAME_ID, beta, alpha, second};
+    expectHome(listed, 4);
+    restartOnHome(back, 4);
+    pollOnce();
+    expectHome(listed, 4);
+
+    // Without a clean stop there is nothing to restore.
+    homeStop(0);
+    assert(access(saved, F_OK) == 0);
+    writeText(saved, "not a title id\n");
+    writeText(order, "enabled=off\n");
+    memcpy(g_ns_order, back, sizeof(back));
+    g_touch_count = 0;
+    assert(homeStart());
+    pollTwice();
+    assert(g_touch_count == 0 && access(saved, F_OK) != 0);
+    printf("[PASS] a restart keeps the order of HOME\n");
+}
+
+/* Version 0.4.0 removes its tiles without saving the order. */
+static void updateFromOldPlugin(const uint64_t* left, size_t count) {
+    homeStop(0);
+    assert(remove(MOUNTER_DIR "/last-order.txt") == 0);
+    memcpy(g_ns_order, left, count * sizeof(left[0]));
+    g_ns_order_count = count;
+    g_touch_count = 0;
+    assert(homeStart());
+}
+
+static void testUpdateFromOldPlugin(void) {
+    resetFixture();
+    makeNroFileFs("/switch/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/beta.nro", "Beta", NULL);
+    startCatalog();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t second = GAME_ID + 0x2000u;
+    const char* order = MOUNTER_DIR "/order.txt";
+    const uint64_t games[] = {GAME_ID, second};
+    const uint64_t back[] = {alpha, beta, GAME_ID, second};
+    const uint64_t games_first[] = {GAME_ID, second, alpha, beta};
+    memcpy(g_ns_order, games, sizeof(games));
+    g_ns_order_count = 2;
+
+    // A first installation shows the new tiles in front.
+    pollOnce();
+    memcpy(g_ns_order, back, sizeof(back));
+    g_ns_order_count = 4;
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    updateFromOldPlugin(games, 2);
+    pollOnce();
+    memcpy(g_ns_order, back, sizeof(back));
+    g_ns_order_count = 4;
+    pollOnce();
+    expectHome(games_first, 4);
+    g_touch_count = 0;
+    memcpy(g_ns_order, back, sizeof(back));
+    pollTwice();
+    assert(g_touch_count == 0); // Only once.
+
+    // The companion runs during its own update and stays on HOME.
+    writeText(order, "enabled=off\nalpha.nro\n");
+    const uint64_t running[] = {beta, GAME_ID, second};
+    updateFromOldPlugin(running, 3);
+    homePoll(beta, true);
+    memcpy(g_ns_order, back, sizeof(back));
+    g_ns_order_count = 4;
+    homePoll(beta, true);
+    const uint64_t companion[] = {beta, GAME_ID, second, alpha};
+    expectHome(companion, 4);
+
+    // A saved list keeps its homebrews in front, without a guessed last app.
+    writeText(order, "beta.nro\nalpha.nro\n");
+    updateFromOldPlugin(games, 2);
+    memcpy(g_ns_order, back, sizeof(back));
+    g_ns_order_count = 4;
+    pollOnce();
+    const uint64_t listed[] = {beta, alpha, GAME_ID, second};
+    expectHome(listed, 4);
+
+    // After a crash the tiles never left HOME.
+    writeText(order, "enabled=off\n");
+    updateFromOldPlugin(back, 4);
+    pollTwice();
+    assert(g_touch_count == 0);
+    printf("[PASS] an update from 0.4.0 puts the games in front once\n");
+}
+
+/* The companion writes the order to apply, then deletes order.txt. */
+static void testResetFromCompanion(void) {
+    resetFixture();
+    makeNroFileFs("/switch/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/beta.nro", "Beta", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t mine[] = {alpha, GAME_ID, beta};
+    const uint64_t played[] = {beta, GAME_ID, alpha};
+    const char* order = MOUNTER_DIR "/order.txt";
+    char list[64];
+    (void)snprintf(list, sizeof(list), "alpha.nro\n%016llx\nbeta.nro\n",
+                   (unsigned long long)GAME_ID);
+    writeText(order, list);
+    memcpy(g_ns_order, mine, sizeof(mine));
+    g_ns_order_count = 3;
+    pollOnce();
+
+    // An active list wins until the companion has deleted it.
+    assert(tileOrderSaveOnce(played, 3));
+    homePoll(beta, true);
+    assert(access(TILE_ORDER_ONCE_PATH, F_OK) == 0);
+    assert(remove(order) == 0);
+    homePoll(beta, true);
+    expectHome(played, 3);
+    assert(access(TILE_ORDER_ONCE_PATH, F_OK) != 0);
+
+    // HOME is free again.
+    g_touch_count = 0;
+    memcpy(g_ns_order, mine, sizeof(mine));
+    pollTwice();
+    assert(g_touch_count == 0);
+
+    // The plugin stops before it sees the reset.
+    assert(tileOrderSaveOnce(played, 3));
+    restartOnHome(mine, 3);
+    pollOnce();
+    expectHome(played, 3);
+    printf("[PASS] a reset from the companion is applied once\n");
+}
+
 int main(void) {
     testScanAndMount();
     testSysModulesAndExclusions();
@@ -1477,6 +1764,10 @@ int main(void) {
     testOrderOnConsole();
     testOrderUpdates();
     testOrderDuringLaunch();
+    testOrderWithGames();
+    testOrderAcrossRestart();
+    testUpdateFromOldPlugin();
+    testResetFromCompanion();
 
     homeStop(0u);
     assert(system("rm -rf " CATALOG_TEST_ROOT) == 0);

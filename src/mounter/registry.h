@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "nca.h"
+#include "../shared/tile_order.h"
 #include "../shared/title_id.h"
 
 typedef struct {
@@ -52,16 +53,24 @@ size_t registryListMounterTitles(uint64_t id_min, uint64_t id_max,
                                  MounterTitleRecord* out, size_t max,
                                  RegistryListReport* report);
 
+typedef struct {
+    uint64_t title_id;
+    uint32_t position;
+} RegistryGame;
+
 /* One-based HOME positions double as visibility flags. Zero means absent.
- * Only the last running app can be needed outside the catalog range. */
+ * Titles outside the catalog range are games: they can be moved on HOME, but
+ * nothing here may install, hide or remove them. */
 typedef struct {
     uint32_t position[MOUNTER_TITLE_ID_COUNT];
-    uint32_t recent_position;
+    RegistryGame games[TILE_ORDER_MAX_GAMES]; /* In HOME order. */
+    size_t game_count;
+    bool games_incomplete; /* More games than the table can hold. */
     bool duplicate;
 } RegistryMenu;
 
 /* A failed listing is never evidence that a tile disappeared. */
-bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu);
+bool registryListMenu(uint64_t base, RegistryMenu* menu);
 
 /* NS command 904. Returns the raw result code; zero means success. */
 uint32_t registryTouchApplication(uint64_t title_id);

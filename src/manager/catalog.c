@@ -16,7 +16,6 @@
 #endif
 
 #include "mounter/nso.h"
-#include "shared/tile_order.h"
 
 static bool commitSd(void) {
 #if defined(__SWITCH__)
@@ -32,11 +31,14 @@ static const char* baseName(const char* path) {
 }
 
 static bool sameFileName(const Tile* tile, const char* name) {
-    return strcasecmp(baseName(tile->path), name) == 0;
+    return !tile->is_game && strcasecmp(baseName(tile->path), name) == 0;
 }
 
 /* A marker in hidden/ is named after a title id or a file name. */
 static bool markerMatches(const Tile* tile, const char* marker) {
+    if (tile->is_game) {
+        return false;
+    }
     uint64_t title_id = 0;
     if (titleIdParse16(marker, strlen(marker), &title_id)) {
         return title_id == tile->title_id;
@@ -220,7 +222,7 @@ static bool showTile(const Catalog* catalog, Tile* tile) {
 }
 
 bool catalogSetHidden(Catalog* catalog, size_t index, bool hidden) {
-    if (index >= catalog->count) {
+    if (index >= catalog->count || catalog->tiles[index].is_game) {
         return false;
     }
     /* The plugin or the user may have changed the files since the last read. */
@@ -273,10 +275,21 @@ static void removeIdMarker(const Tile* tile) {
 
 static void dropTile(Catalog* catalog, size_t index) {
     size_t slots = 0;
+    size_t previous = CATALOG_NO_TILE;
     for (size_t i = 0; i < catalog->count; i++) {
         const size_t tile = catalog->order[i];
         if (tile != index) {
             catalog->order[slots++] = tile > index ? tile - 1 : tile;
+        } else if (slots > 0) {
+            previous = catalog->order[slots - 1];
+        }
+    }
+    for (size_t i = 0; i < catalog->unmatched_count; i++) {
+        size_t* after = &catalog->unmatched_after[i];
+        if (*after == index) {
+            *after = previous;
+        } else if (*after != CATALOG_NO_TILE && *after > index) {
+            (*after)--;
         }
     }
     memmove(&catalog->tiles[index], &catalog->tiles[index + 1],
@@ -290,7 +303,7 @@ bool catalogDelete(Catalog* catalog, size_t index) {
     }
     const Tile* tile = &catalog->tiles[index];
     char path[NRO_TITLE_FS_PATH_MAX];
-    if (tile->is_self || !inScannedFolder(tile->path) ||
+    if (tile->is_game || tile->is_self || !inScannedFolder(tile->path) ||
         !titlePathToFs(tile->path, path, sizeof(path)) ||
         (unlink(path) != 0 && errno != ENOENT)) {
         return false;
@@ -331,6 +344,7 @@ static void addTile(Catalog* catalog, const TitleIdRecord* record,
     tile->title_id = record->title_id;
     tile->hidden = false;
     tile->is_self = is_self;
+    tile->is_game = false;
     memcpy(tile->path, record->path, sizeof(tile->path));
     memcpy(tile->name, record->name, sizeof(tile->name));
     if (tile->name[0] == '\0') {
@@ -338,81 +352,101 @@ static void addTile(Catalog* catalog, const TitleIdRecord* record,
     }
 }
 
-static int comparePaths(const void* left, const void* right) {
-    const Tile* a = left;
-    const Tile* b = right;
-    const int order = strcasecmp(a->path, b->path);
-    return order != 0 ? order : strcmp(a->path, b->path);
+static void addGame(Catalog* catalog, uint64_t title_id) {
+    if (catalog->count < CATALOG_MAX_TILES) {
+        Tile* tile = &catalog->tiles[catalog->count++];
+        memset(tile, 0, sizeof(*tile));
+        tile->title_id = title_id;
+        tile->is_game = true;
+    }
 }
 
-typedef struct {
-    size_t tile;
-    int entry;
-} OrderedTile;
-
-static const Tile* g_order_tiles;
 static TileOrder g_order_scratch;
 
-static int compareOrderedTiles(const void* left, const void* right) {
-    const OrderedTile* a = left;
-    const OrderedTile* b = right;
-    const bool a_new = a->entry < 0;
-    const bool b_new = b->entry < 0;
-    if (a_new != b_new) {
-        return a_new ? -1 : 1;
-    }
-    if (!a_new && a->entry != b->entry) {
-        return a->entry < b->entry ? -1 : 1;
-    }
-    const Tile* ta = &g_order_tiles[a->tile];
-    const Tile* tb = &g_order_tiles[b->tile];
-    return comparePaths(ta, tb);
+static TileOrderItem orderItem(const Tile* tile) {
+    return (TileOrderItem){tile->title_id, tile->is_game ? NULL : tile->path};
 }
 
-static bool matchesAnyTile(const Catalog* catalog, const char* entry) {
-    for (size_t i = 0; i < catalog->count; i++) {
-        if (tileOrderMatchesPath(entry, catalog->tiles[i].path)) {
-            return true;
+/* The order of HOME, then the tiles that are not on it. */
+static void orderLikeHome(Catalog* catalog, const HomeListing* home) {
+    static bool placed[CATALOG_MAX_TILES];
+    memset(placed, 0, sizeof(placed));
+    size_t slots = 0;
+    for (size_t i = 0; home && i < home->count; i++) {
+        for (size_t tile = 0; tile < catalog->count; tile++) {
+            if (!placed[tile] &&
+                catalog->tiles[tile].title_id == home->ids[i]) {
+                placed[tile] = true;
+                catalog->order[slots++] = tile;
+                break;
+            }
         }
     }
-    return false;
+    for (size_t tile = 0; tile < catalog->count; tile++) {
+        if (!placed[tile]) {
+            catalog->order[slots++] = tile;
+        }
+    }
 }
 
-static bool applyOrder(Catalog* catalog) {
-    TileOrder* order = &g_order_scratch;
-    const TileOrderLoadResult result = tileOrderLoad(order, TILE_ORDER_PATH);
-    for (size_t i = 0; i < catalog->count; i++) {
+static void orderLikeFile(Catalog* catalog, const TileOrder* order) {
+    static TileOrderItem items[CATALOG_MAX_TILES];
+    size_t sorted = 0;
+    /* The games are last in tiles. The plugin leaves them behind the
+     * homebrews when the file lists none. */
+    while (sorted < catalog->count &&
+           (order->has_games || !catalog->tiles[sorted].is_game)) {
+        items[sorted] = orderItem(&catalog->tiles[sorted]);
+        sorted++;
+    }
+    (void)tileOrderSort(order, items, sorted, catalog->order);
+    for (size_t i = sorted; i < catalog->count; i++) {
         catalog->order[i] = i;
     }
-    catalog->unmatched_count = 0;
-    catalog->order_enabled = result == TILE_ORDER_LOAD_OK && !order->disabled;
-    catalog->recent_first = result != TILE_ORDER_LOAD_OK || order->recent_first;
-    if (result == TILE_ORDER_LOAD_MISSING) {
-        return true;
-    }
-    if (result == TILE_ORDER_LOAD_INVALID) {
-        return false;
-    }
-    static OrderedTile tiles[MOUNTER_TITLE_ID_COUNT];
-    g_order_tiles = catalog->tiles;
-    for (size_t i = 0; i < catalog->count; i++) {
-        tiles[i].tile = i;
-        tiles[i].entry = tileOrderFindEntry(order, catalog->tiles[i].path);
-    }
-    qsort(tiles, catalog->count, sizeof(tiles[0]), compareOrderedTiles);
-    for (size_t i = 0; i < catalog->count; i++) {
-        catalog->order[i] = tiles[i].tile;
-    }
+}
+
+static void keepUnmatched(Catalog* catalog, const TileOrder* order) {
+    size_t after = CATALOG_NO_TILE;
     for (size_t i = 0; i < order->count; i++) {
-        if (!matchesAnyTile(catalog, order->entries[i].entry)) {
-            memcpy(catalog->unmatched[catalog->unmatched_count++],
-                   order->entries[i].entry, NRO_TITLE_PATH_MAX);
+        const char* entry = order->entries[i].entry;
+        bool matched = false;
+        /* A file name can match several tiles: stay behind the last one. */
+        for (size_t slot = 0; slot < catalog->count; slot++) {
+            const size_t tile = catalog->order[slot];
+            const TileOrderItem item = orderItem(&catalog->tiles[tile]);
+            if (tileOrderMatches(entry, &item)) {
+                matched = true;
+                after = tile;
+            }
+        }
+        if (!matched) {
+            const size_t index = catalog->unmatched_count++;
+            memcpy(catalog->unmatched[index], entry, NRO_TITLE_PATH_MAX);
+            catalog->unmatched_after[index] = after;
         }
     }
+}
+
+static bool applyOrder(Catalog* catalog, const HomeListing* home) {
+    TileOrder* order = &g_order_scratch;
+    const TileOrderLoadResult result = tileOrderLoad(order, TILE_ORDER_PATH);
+    catalog->unmatched_count = 0;
+    catalog->order_enabled = result == TILE_ORDER_LOAD_OK && !order->disabled;
+    catalog->recent_first = !catalog->order_enabled || order->recent_first;
+    if (result != TILE_ORDER_LOAD_OK) {
+        orderLikeHome(catalog, home);
+        return result == TILE_ORDER_LOAD_MISSING;
+    }
+    orderLikeFile(catalog, order);
+    keepUnmatched(catalog, order);
     return true;
 }
 
-bool catalogLoad(Catalog* catalog, const char* own_path) {
+bool catalogLoad(Catalog* catalog, const char* own_path,
+                 const HomeListing* home) {
+    /* A title of ids.txt is never a game, even when its file is missing. */
+    static bool homebrew[CATALOG_MAX_TILES];
+    memset(homebrew, 0, sizeof(homebrew));
     catalog->count = 0;
     catalog->unmatched_count = 0;
     FILE* file = fopen(MOUNTER_IDS_PATH, "rb");
@@ -434,9 +468,14 @@ bool catalogLoad(Catalog* catalog, const char* own_path) {
         if (read == TITLE_READ_EOF || read == TITLE_READ_ERROR) {
             break;
         }
-        if (read == TITLE_READ_OK &&
-            titleIdRecordParseLine(line, length, &record) == TITLE_ID_LINE_OK &&
-            canBeTile(record.path)) {
+        if (read != TITLE_READ_OK ||
+            titleIdRecordParseLine(line, length, &record) != TITLE_ID_LINE_OK) {
+            continue;
+        }
+        for (size_t i = 0; home && i < home->count; i++) {
+            homebrew[i] |= home->ids[i] == record.title_id;
+        }
+        if (canBeTile(record.path)) {
             const bool is_self =
                 own_sd_path && titlePathEquals(record.path, own_sd_path);
             addTile(catalog, &record, is_self);
@@ -445,8 +484,13 @@ bool catalogLoad(Catalog* catalog, const char* own_path) {
     (void)fclose(file);
     qsort(catalog->tiles, catalog->count, sizeof(catalog->tiles[0]),
           compareNames);
+    for (size_t i = 0; home && i < home->count; i++) {
+        if (!homebrew[i] && !titleIdIsMounter(home->ids[i])) {
+            addGame(catalog, home->ids[i]);
+        }
+    }
     const bool hidden_ok = readHidden(catalog);
-    const bool order_ok = applyOrder(catalog);
+    const bool order_ok = applyOrder(catalog, home);
     return hidden_ok && order_ok && read != TITLE_READ_ERROR;
 }
 
@@ -474,6 +518,10 @@ bool catalogMoveTile(Catalog* catalog, size_t from_slot, size_t to_slot) {
 static void orderKeyForTile(const Catalog* catalog, size_t tile_index,
                             char out[NRO_TITLE_PATH_MAX]) {
     const Tile* tile = &catalog->tiles[tile_index];
+    if (tile->is_game) {
+        titleIdFormat(tile->title_id, out);
+        return;
+    }
     const char* name = baseName(tile->path);
     size_t same = 0;
     for (size_t i = 0; i < catalog->count; i++) {
@@ -490,17 +538,27 @@ static void orderKeyForTile(const Catalog* catalog, size_t tile_index,
     (void)snprintf(out, NRO_TITLE_PATH_MAX, "%s", relative);
 }
 
-static bool collectOrder(const Catalog* catalog, TileOrder* order) {
-    order->count = 0;
-    for (size_t i = 0; i < catalog->count; i++) {
-        char key[NRO_TITLE_PATH_MAX];
-        orderKeyForTile(catalog, catalog->order[i], key);
-        if (!tileOrderAdd(order, key)) {
+static bool addUnmatched(const Catalog* catalog, size_t after,
+                         TileOrder* order) {
+    for (size_t i = 0; i < catalog->unmatched_count; i++) {
+        if (catalog->unmatched_after[i] == after &&
+            !tileOrderAdd(order, catalog->unmatched[i])) {
             return false;
         }
     }
-    for (size_t i = 0; i < catalog->unmatched_count; i++) {
-        if (!tileOrderAdd(order, catalog->unmatched[i])) {
+    return true;
+}
+
+static bool collectOrder(const Catalog* catalog, TileOrder* order) {
+    tileOrderClear(order);
+    if (!addUnmatched(catalog, CATALOG_NO_TILE, order)) {
+        return false;
+    }
+    for (size_t i = 0; i < catalog->count; i++) {
+        char key[NRO_TITLE_PATH_MAX];
+        orderKeyForTile(catalog, catalog->order[i], key);
+        if (!tileOrderAdd(order, key) ||
+            !addUnmatched(catalog, catalog->order[i], order)) {
             return false;
         }
     }
@@ -509,10 +567,12 @@ static bool collectOrder(const Catalog* catalog, TileOrder* order) {
 
 bool catalogSaveOrder(const Catalog* catalog) {
     TileOrder* order = &g_order_scratch;
+    if (!collectOrder(catalog, order)) {
+        return false;
+    }
     order->disabled = !catalog->order_enabled;
     order->recent_first = catalog->recent_first;
-    return collectOrder(catalog, order) &&
-           tileOrderSave(order, TILE_ORDER_PATH, TILE_ORDER_TMP_PATH);
+    return tileOrderSave(order, TILE_ORDER_PATH, TILE_ORDER_TMP_PATH);
 }
 
 bool catalogSetOrderOptions(Catalog* catalog, bool enabled, bool recent_first) {
@@ -522,6 +582,7 @@ bool catalogSetOrderOptions(Catalog* catalog, bool enabled, bool recent_first) {
         (result == TILE_ORDER_LOAD_MISSING && !collectOrder(catalog, order))) {
         return false;
     }
+    recent_first = recent_first || !enabled;
     order->disabled = !enabled;
     order->recent_first = recent_first;
     if (!tileOrderSave(order, TILE_ORDER_PATH, TILE_ORDER_TMP_PATH)) {
@@ -529,5 +590,37 @@ bool catalogSetOrderOptions(Catalog* catalog, bool enabled, bool recent_first) {
     }
     catalog->order_enabled = enabled;
     catalog->recent_first = recent_first;
+    return true;
+}
+
+bool catalogResetOrder(Catalog* catalog, const uint32_t* last_played) {
+    static size_t sorted[CATALOG_MAX_TILES];
+    static uint64_t title_ids[CATALOG_MAX_TILES];
+    for (size_t i = 0; i < catalog->count; i++) {
+        /* Tiles that were never played keep their current order. */
+        const size_t tile = catalog->order[i];
+        size_t slot = i;
+        while (slot > 0 && last_played[sorted[slot - 1]] < last_played[tile]) {
+            sorted[slot] = sorted[slot - 1];
+            slot--;
+        }
+        sorted[slot] = tile;
+    }
+    for (size_t i = 0; i < catalog->count; i++) {
+        title_ids[i] = catalog->tiles[sorted[i]].title_id;
+    }
+    /* The plugin ignores this file as long as order.txt is active. */
+    if (!tileOrderSaveOnce(title_ids, catalog->count)) {
+        return false;
+    }
+    if (remove(TILE_ORDER_PATH) != 0 && errno != ENOENT) {
+        (void)remove(TILE_ORDER_ONCE_PATH);
+        return false;
+    }
+    (void)tileOrderCommit();
+    memcpy(catalog->order, sorted, catalog->count * sizeof(sorted[0]));
+    catalog->unmatched_count = 0;
+    catalog->order_enabled = false;
+    catalog->recent_first = true;
     return true;
 }

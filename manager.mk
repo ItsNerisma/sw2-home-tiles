@@ -12,7 +12,7 @@ MANAGER_UI_SRC := src/manager/ui.c src/manager/icons.c src/mounter/nro.c \
 MANAGER_UPDATE_SRC := src/manager/http.c src/manager/release.c \
     src/manager/update.c src/shared/sha256.c
 MANAGER_SRC := src/manager/main.c src/manager/https.c src/manager/updater.c \
-    src/manager/plugin_restart.c $(MANAGER_UI_SRC) $(MANAGER_UPDATE_SRC)
+    src/manager/plugin_restart.c src/manager/games.c $(MANAGER_UI_SRC) $(MANAGER_UPDATE_SRC)
 MANAGER_HEADERS := $(wildcard src/manager/*.h src/mounter/*.h src/shared/*.h) \
     manager.mk Makefile
 # -isystem: the warnings of the stb headers are not ours to fix.
@@ -53,8 +53,14 @@ $(BUILD)/test_update: tests/test_update.c $(MANAGER_UPDATE_SRC) \
 	$(HOST_CC) $(HOST_CFLAGS) -DMOUNTER_SD_PREFIX='"."' \
 	    tests/test_update.c $(MANAGER_UPDATE_SRC) -o $@
 
-test-manager: $(BUILD)/test_manager $(BUILD)/test_update
+$(BUILD)/test_ui: tests/test_ui.c $(MANAGER_UI_SRC) $(MANAGER_HEADERS) \
+    | $(BUILD) manager-deps
+	$(HOST_CC) $(HOST_CFLAGS) $(MANAGER_FLAGS) -DMOUNTER_SD_PREFIX='"."' \
+	    tests/test_ui.c $(MANAGER_UI_SRC) -lm -o $@
+
+test-manager: $(BUILD)/test_manager $(BUILD)/test_ui $(BUILD)/test_update
 	./$(BUILD)/test_manager
+	./$(BUILD)/test_ui
 	./$(BUILD)/test_update
 
 # Example: make manager-preview PREVIEW_SD=path/to/sd PREVIEW_SELECTED=1

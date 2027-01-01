@@ -15,9 +15,9 @@
 /* Layout, in pixels */
 
 #define MARGIN 60
-#define HEADER_MIDDLE 45
-#define HEADER_LINE_TOP 87
-#define NOTE_MIDDLE 628
+#define CONTENT_WIDTH (UI_WIDTH_PX - 2 * MARGIN)
+#define HEADER_MIDDLE 43
+#define HEADER_LINE_TOP 80
 #define FOOTER_LINE_TOP 648
 #define FOOTER_MIDDLE 685
 #define SWITCH_WIDTH 44
@@ -25,26 +25,40 @@
 #define SHOULDER_HEIGHT 24
 #define SHOULDER_CORNER 6
 #define SHOULDER_OUTER_CORNER 14
-#define COLUMN_COUNT 5
+/* One screen holds the 12 tiles of the HOME row. */
+#define COLUMN_COUNT 6
 #define ROW_COUNT 2
-#define GRID_LEFT 100
-#define GRID_TOP 124
-#define COLUMN_PITCH (ICON_SIZE_PX + 60)
-#define ROW_PITCH 261
-#define NAME_WIDTH (ICON_SIZE_PX + 40)
-#define FRAME_GAP 5
+#define HOME_ROW_TILES 12u
+#define GRID_LEFT 64
+#define GRID_TOP 110
+#define COLUMN_PITCH 200
+#define ROW_PITCH 204
+#define ROW_LIMIT_HEIGHT 26
+#define NAME_WIDTH (ICON_SIZE_PX + 34)
+#define FRAME_GAP 4
 #define FRAME_THICKNESS 4
-#define SCROLL_LEFT 1236
-#define SCROLL_HEIGHT (FOOTER_LINE_TOP - 24 - GRID_TOP)
+/* In proportion to the icons of HOME. */
+#define ICON_CORNER 11
+#define SCROLL_LEFT 1238
+#define SCROLL_HEIGHT (ROW_COUNT * ROW_PITCH - 14)
+#define DETAILS_TOP 546
+#define DETAILS_HEIGHT 84
+#define DETAILS_PADDING 24
+#define PANEL_CORNER 12
 #define DIALOG_WIDTH 820
 #define DIALOG_HEIGHT 270
 #define DIALOG_PADDING 40
+#define DIALOG_CORNER 16
+#define SETTING_PITCH 100
+#define SETTING_HEIGHT 90
+#define SETTINGS_HEIGHT (84 + UI_SETTING_COUNT * SETTING_PITCH + 66)
 #define BUSY_HEIGHT 150
 
 /* 0xRRGGBB */
 
 #define BACKGROUND 0x2D2D2D
-#define LINE 0x777777
+#define LINE 0x555555
+#define PANEL 0x383838
 #define TEXT 0xFFFFFF
 #define DIM_TEXT 0x999999
 #define ACCENT 0x19D3E0
@@ -60,16 +74,44 @@ static size_t itemCount(const Ui* ui) {
     return ui->catalog ? ui->catalog->count : 0;
 }
 
-static size_t tileAt(const Ui* ui, size_t index) {
-    return ui->catalog ? ui->catalog->order[index] : CATALOG_NO_TILE;
+static size_t shownCount(const Ui* ui) {
+    size_t shown = 0;
+    for (size_t i = 0; i < itemCount(ui); i++) {
+        shown += !ui->catalog->tiles[i].hidden;
+    }
+    return shown;
+}
+
+/* Converts a grid slot, which must hold a tile, to a slot of catalog->order. */
+static size_t orderSlot(const Ui* ui, size_t slot) {
+    const Catalog* catalog = ui->catalog;
+    const size_t shown = shownCount(ui);
+    const bool hidden = slot >= shown;
+    size_t left = hidden ? slot - shown : slot;
+    size_t i = 0;
+    while (catalog->tiles[catalog->order[i]].hidden != hidden || left-- > 0) {
+        i++;
+    }
+    return i;
+}
+
+size_t uiTileAt(const Ui* ui, size_t slot) {
+    return slot < itemCount(ui) ? ui->catalog->order[orderSlot(ui, slot)]
+                                : CATALOG_NO_TILE;
 }
 
 const Tile* uiCurrentTile(const Ui* ui) {
-    if (!ui->catalog || ui->selected >= itemCount(ui)) {
-        return NULL;
-    }
-    const size_t tile = tileAt(ui, ui->selected);
+    const size_t tile = uiTileAt(ui, ui->selected);
     return tile == CATALOG_NO_TILE ? NULL : &ui->catalog->tiles[tile];
+}
+
+void uiVisibleSlots(const Ui* ui, size_t* first, size_t* end) {
+    const size_t count = itemCount(ui);
+    *first = ui->first_row * COLUMN_COUNT;
+    *end = *first + ROW_COUNT * COLUMN_COUNT;
+    if (*end > count) {
+        *end = count;
+    }
 }
 
 static void scrollToSelection(Ui* ui) {
@@ -112,28 +154,59 @@ void uiMove(Ui* ui, int columns, int rows) {
     scrollToSelection(ui);
 }
 
-void uiStartMove(Ui* ui) {
-    if (itemCount(ui) == 0) {
+void uiMovePage(Ui* ui, int direction) {
+    const size_t count = itemCount(ui);
+    if (count == 0) {
         return;
     }
-    ui->moving = true;
-    ui->move_origin = ui->selected;
+    const int row = (int)(ui->selected / COLUMN_COUNT);
+    const int last_row = (int)((count - 1) / COLUMN_COUNT);
+    int target = row + direction * ROW_COUNT;
+    target = target < 0 ? 0 : target > last_row ? last_row : target;
+    uiMove(ui, 0, target - row);
+}
+
+void uiSelectTile(Ui* ui, size_t tile_index) {
+    for (size_t slot = 0; slot < itemCount(ui); slot++) {
+        if (uiTileAt(ui, slot) == tile_index) {
+            ui->selected = slot;
+            scrollToSelection(ui);
+            return;
+        }
+    }
+}
+
+void uiStartMove(Ui* ui) {
+    if (ui->selected < shownCount(ui)) {
+        ui->moving = true;
+        ui->move_origin = orderSlot(ui, ui->selected);
+    }
+}
+
+static void placeGrabbed(Ui* ui, Catalog* catalog, size_t target) {
+    if (catalogMoveTile(catalog, orderSlot(ui, ui->selected),
+                        orderSlot(ui, target))) {
+        ui->selected = target;
+        scrollToSelection(ui);
+    }
 }
 
 void uiMoveGrabbed(Ui* ui, Catalog* catalog, int columns, int rows) {
-    if (!ui->moving || !catalog) {
-        return;
+    size_t target = 0;
+    if (ui->moving &&
+        gridTarget(shownCount(ui), ui->selected, columns, rows, &target)) {
+        placeGrabbed(ui, catalog, target);
     }
-    size_t target = ui->selected;
-    if (!gridTarget(catalog->count, ui->selected, columns, rows, &target) ||
-        target == ui->selected) {
-        return;
+}
+
+void uiMoveGrabbedToEdge(Ui* ui, Catalog* catalog, bool end) {
+    if (ui->moving) {
+        placeGrabbed(ui, catalog, end ? shownCount(ui) - 1 : 0);
     }
-    if (!catalogMoveTile(catalog, ui->selected, target)) {
-        return;
-    }
-    ui->selected = target;
-    scrollToSelection(ui);
+}
+
+bool uiHasMoved(const Ui* ui) {
+    return ui->moving && orderSlot(ui, ui->selected) != ui->move_origin;
 }
 
 void uiStopMove(Ui* ui) {
@@ -141,13 +214,13 @@ void uiStopMove(Ui* ui) {
 }
 
 void uiCancelMove(Ui* ui, Catalog* catalog) {
-    if (!ui->moving || !catalog) {
+    if (!ui->moving) {
         return;
     }
-    if (ui->selected != ui->move_origin &&
-        catalogMoveTile(catalog, ui->selected, ui->move_origin)) {
-        ui->selected = ui->move_origin;
-        scrollToSelection(ui);
+    const size_t tile = uiTileAt(ui, ui->selected);
+    if (catalogMoveTile(catalog, orderSlot(ui, ui->selected),
+                        ui->move_origin)) {
+        uiSelectTile(ui, tile);
     }
     ui->moving = false;
 }
@@ -223,10 +296,10 @@ static void drawDisc(const Canvas* canvas, int center_x, int center_y,
     }
 }
 
-/* The shape of the R button: low, with a rounder top right corner. A disc
- * would read as a stick. */
+/* The shape of a shoulder button: low, with a rounder top corner on its outer
+ * side. A disc would read as a stick. */
 static void drawShoulder(const Canvas* canvas, int left, int top,
-                         uint32_t rgb) {
+                         bool outer_right, uint32_t rgb) {
     for (int y = 0; y < SHOULDER_HEIGHT; y++) {
         for (int x = 0; x < SHOULDER_WIDTH; x++) {
             const float px = (float)x + 0.5f;
@@ -234,7 +307,8 @@ static void drawShoulder(const Canvas* canvas, int left, int top,
             const bool right = px > SHOULDER_WIDTH / 2.0f;
             const bool upper = py < SHOULDER_HEIGHT / 2.0f;
             const float radius =
-                right && upper ? SHOULDER_OUTER_CORNER : SHOULDER_CORNER;
+                right == outer_right && upper ? SHOULDER_OUTER_CORNER
+                                              : SHOULDER_CORNER;
             /* How far the pixel is past the center of its corner. */
             const float dx = radius - (right ? SHOULDER_WIDTH - px : px);
             const float dy = radius - (upper ? py : SHOULDER_HEIGHT - py);
@@ -245,16 +319,42 @@ static void drawShoulder(const Canvas* canvas, int left, int top,
     }
 }
 
-static void drawFrame(const Canvas* canvas, int left, int top, uint32_t rgb,
-                      int thickness) {
-    const int inset = FRAME_GAP + thickness;
-    const int size = ICON_SIZE_PX + 2 * inset;
-    left -= inset;
-    top -= inset;
-    drawBox(canvas, left, top, size, thickness, rgb);
-    drawBox(canvas, left, top + size - thickness, size, thickness, rgb);
-    drawBox(canvas, left, top, thickness, size, rgb);
-    drawBox(canvas, left + size - thickness, top, thickness, size, rgb);
+/* How much of the pixel at (x, y) is inside a box with round corners. */
+static float boxCoverage(int x, int y, int width, int height, int corner) {
+    const float middle_x = (float)width / 2;
+    const float middle_y = (float)height / 2;
+    const float dx =
+        fabsf((float)x + 0.5f - middle_x) - (middle_x - (float)corner);
+    const float dy =
+        fabsf((float)y + 0.5f - middle_y) - (middle_y - (float)corner);
+    const float distance = hypotf(fmaxf(dx, 0), fmaxf(dy, 0));
+    return fminf(fmaxf((float)corner + 0.5f - distance, 0), 1);
+}
+
+static void drawRoundBox(const Canvas* canvas, int left, int top, int width,
+                         int height, int corner, uint32_t rgb) {
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            blend(canvas, left + x, top + y, rgb,
+                  boxCoverage(x, y, width, height, corner));
+        }
+    }
+}
+
+/* Around an icon, with a gap. */
+static void drawFrame(const Canvas* canvas, int left, int top, uint32_t rgb) {
+    const int inset = FRAME_GAP + FRAME_THICKNESS;
+    const int outer = ICON_SIZE_PX + 2 * inset;
+    const int inner = ICON_SIZE_PX + 2 * FRAME_GAP;
+    for (int y = 0; y < outer; y++) {
+        for (int x = 0; x < outer; x++) {
+            const float hole =
+                boxCoverage(x - FRAME_THICKNESS, y - FRAME_THICKNESS, inner,
+                            inner, ICON_CORNER + FRAME_GAP);
+            blend(canvas, left - inset + x, top - inset + y, rgb,
+                  boxCoverage(x, y, outer, outer, ICON_CORNER + inset) - hole);
+        }
+    }
 }
 
 static void drawIcon(const Canvas* canvas, const uint32_t* icon, int left,
@@ -269,7 +369,9 @@ static void drawIcon(const Canvas* canvas, const uint32_t* icon, int left,
                     (pixel[0] * 54u + pixel[1] * 183u + pixel[2] * 19u) >> 8;
                 rgb = gray * 0x010101u;
             }
-            blend(canvas, left + x, top + y, rgb, faded ? 0.28f : 1);
+            blend(canvas, left + x, top + y, rgb,
+                  boxCoverage(x, y, ICON_SIZE_PX, ICON_SIZE_PX, ICON_CORNER) *
+                      (faded ? 0.28f : 1));
         }
     }
 }
@@ -360,10 +462,10 @@ static float drawText(const Canvas* canvas, const char* text, float left,
 }
 
 /* A line that is too long ends with three dots. */
-static void fitLine(char line[NRO_TITLE_NAME_MAX + 4], const char* text,
-                    float size, int max_width) {
+static void fitLine(char* line, size_t capacity, const char* text, float size,
+                    int max_width) {
     static const char dots[] = "...";
-    (void)snprintf(line, NRO_TITLE_NAME_MAX + sizeof(dots), "%s", text);
+    (void)snprintf(line, capacity - sizeof(dots) + 1, "%s", text);
     if (measureText(line, size) <= (float)max_width) {
         return;
     }
@@ -382,7 +484,7 @@ static void fitLine(char line[NRO_TITLE_NAME_MAX + 4], const char* text,
 static void drawCentered(const Canvas* canvas, const char* text, int center,
                          int middle, float size, int max_width, uint32_t rgb) {
     char line[NRO_TITLE_NAME_MAX + 4];
-    fitLine(line, text, size, max_width);
+    fitLine(line, sizeof(line), text, size, max_width);
     drawText(canvas, line, (float)center - measureText(line, size) / 2, middle,
              size, rgb);
 }
@@ -390,8 +492,17 @@ static void drawCentered(const Canvas* canvas, const char* text, int center,
 static void drawLeft(const Canvas* canvas, const char* text, int left,
                      int middle, float size, int max_width, uint32_t rgb) {
     char line[NRO_TITLE_NAME_MAX + 4];
-    fitLine(line, text, size, max_width);
+    fitLine(line, sizeof(line), text, size, max_width);
     drawText(canvas, line, (float)left, middle, size, rgb);
+}
+
+/* Ends at right. */
+static void drawRight(const Canvas* canvas, const char* text, int right,
+                      int middle, float size, int max_width, uint32_t rgb) {
+    char line[NRO_TITLE_NAME_MAX + 4];
+    fitLine(line, sizeof(line), text, size, max_width);
+    drawText(canvas, line, (float)right - measureText(line, size), middle,
+             size, rgb);
 }
 
 /* Screen */
@@ -400,7 +511,7 @@ static void drawLeft(const Canvas* canvas, const char* text, int left,
 static int drawButton(const Canvas* canvas, const char* key, const char* label,
                       int right, int middle, uint32_t ink) {
     const int text_left = right - (int)measureText(label, 18);
-    const bool shoulder = strcmp(key, "R") == 0;
+    const bool shoulder = strcmp(key, "R") == 0 || key[0] == 'Z';
     const int key_width = (int)measureText(key, 17);
     int radius = key_width / 2 + 7;
     if (shoulder) {
@@ -412,7 +523,7 @@ static int drawButton(const Canvas* canvas, const char* key, const char* label,
     drawText(canvas, label, (float)text_left, middle, 18, ink);
     if (shoulder) {
         drawShoulder(canvas, center - radius, middle - SHOULDER_HEIGHT / 2,
-                     ink);
+                     strchr(key, 'R') != NULL, ink);
     } else {
         drawDisc(canvas, center, middle, radius, ink);
     }
@@ -425,18 +536,14 @@ static int drawButton(const Canvas* canvas, const char* key, const char* label,
     return center - radius;
 }
 
-/* A footer button followed by the switch it flips. Returns where it starts. */
-static int drawToggle(const Canvas* canvas, const char* key, const char* label,
-                      bool on, bool available, int right) {
+static void drawSwitch(const Canvas* canvas, bool on, bool available,
+                       int right, int middle) {
     const uint32_t ink = available ? TEXT : DIM_TEXT;
     const uint32_t color = on ? (available ? ACCENT : 0x417073) : 0x626262;
     const int track = right - SWITCH_WIDTH;
-    drawDisc(canvas, track + 12, FOOTER_MIDDLE, 12, color);
-    drawDisc(canvas, track + 32, FOOTER_MIDDLE, 12, color);
-    drawBox(canvas, track + 12, FOOTER_MIDDLE - 12, 20, 24, color);
-    drawDisc(canvas, track + (on ? 32 : 12), FOOTER_MIDDLE, 9,
+    drawRoundBox(canvas, track, middle - 12, SWITCH_WIDTH, 24, 12, color);
+    drawDisc(canvas, track + (on ? 32 : 12), middle, 9,
              on && available ? BACKGROUND : ink);
-    return drawButton(canvas, key, label, track - 12, FOOTER_MIDDLE, ink);
 }
 
 /* The version of this build, then the newer release if there is one. */
@@ -462,48 +569,41 @@ static void drawHeader(const Canvas* canvas, const Ui* ui) {
     const float end =
         drawText(canvas, "Home Tiles", MARGIN, HEADER_MIDDLE, 28, TEXT);
     if (catalog->count > 0) {
-        size_t shown = 0;
-        for (size_t i = 0; i < catalog->count; i++) {
-            shown += !catalog->tiles[i].hidden;
-        }
-        char count[48];
-        (void)snprintf(count, sizeof(count), "%zu of %zu shown", shown,
-                       catalog->count);
-        drawText(canvas, count, end + 20, HEADER_MIDDLE + 3, 18, DIM_TEXT);
+        const size_t shown = shownCount(ui);
+        char count[64];
+        (void)snprintf(count, sizeof(count), "%zu on HOME, %zu hidden", shown,
+                       catalog->count - shown);
+        drawText(canvas, count, end + 18, HEADER_MIDDLE + 3, 17, DIM_TEXT);
     }
     drawVersion(canvas, ui);
     drawBox(canvas, MARGIN, HEADER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
 }
 
-static void drawTile(const Ui* ui, const Canvas* canvas, size_t index) {
-    const size_t tile_index = tileAt(ui, index);
-    if (tile_index == CATALOG_NO_TILE) {
-        return;
-    }
+static void drawTile(const Ui* ui, const Canvas* canvas, size_t slot, int top) {
+    const size_t tile_index = uiTileAt(ui, slot);
     const Tile* tile = &ui->catalog->tiles[tile_index];
-    const int left = GRID_LEFT + (int)(index % COLUMN_COUNT) * COLUMN_PITCH;
-    const int top =
-        GRID_TOP + (int)(index / COLUMN_COUNT - ui->first_row) * ROW_PITCH;
+    const int left = GRID_LEFT + (int)(slot % COLUMN_COUNT) * COLUMN_PITCH;
     const uint32_t* icon = iconGet(ui->catalog, tile_index);
-    const bool faded = tile->hidden;
     if (icon) {
-        drawIcon(canvas, icon, left, top, faded);
+        drawIcon(canvas, icon, left, top, tile->hidden);
     }
-    if (index == ui->selected) {
-        if (ui->moving) {
-            drawFrame(canvas, left, top, MOVING, 6);
-        } else {
-            drawFrame(canvas, left, top, ACCENT, FRAME_THICKNESS);
-        }
+    if (slot == ui->selected) {
+        drawFrame(canvas, left, top, ui->moving ? MOVING : ACCENT);
     }
-    const int center = left + ICON_SIZE_PX / 2;
-    drawCentered(canvas, tile->name, center, top + ICON_SIZE_PX + 27, 18,
-                 NAME_WIDTH, faded ? DIM_TEXT : TEXT);
-    const char* status = tile->is_self
-                             ? "This app"
-                             : (tile->hidden ? "Hidden" : "Shown");
-    drawCentered(canvas, status, center, top + ICON_SIZE_PX + 50, 15,
-                 NAME_WIDTH, faded ? DIM_TEXT : ACCENT);
+    drawCentered(canvas, tile->name, left + ICON_SIZE_PX / 2,
+                 top + ICON_SIZE_PX + 23, 17, NAME_WIDTH,
+                 tile->hidden ? DIM_TEXT : TEXT);
+}
+
+/* HOME itself only shows its first tiles. */
+static void drawRowLimit(const Canvas* canvas, int middle) {
+    static const char text[] =
+        "End of the HOME row. The next tiles are in All Software.";
+    const int half = (int)measureText(text, 15) / 2 + 12;
+    const int center = UI_WIDTH_PX / 2;
+    drawBox(canvas, MARGIN, middle, center - half - MARGIN, 1, LINE);
+    drawBox(canvas, center + half, middle, center - half - MARGIN, 1, LINE);
+    drawCentered(canvas, text, center, middle, 15, CONTENT_WIDTH, DIM_TEXT);
 }
 
 static void drawGrid(const Ui* ui, const Canvas* canvas) {
@@ -516,10 +616,19 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
                      UI_WIDTH_PX / 2, 380, 18, UI_WIDTH_PX, DIM_TEXT);
         return;
     }
-    const size_t first = ui->first_row * COLUMN_COUNT;
-    for (size_t i = first; i < count && i < first + ROW_COUNT * COLUMN_COUNT;
-         i++) {
-        drawTile(ui, canvas, i);
+    size_t first = 0;
+    size_t end = 0;
+    uiVisibleSlots(ui, &first, &end);
+    int top = GRID_TOP;
+    for (size_t slot = first; slot < end; slot++) {
+        if (slot > first && slot % COLUMN_COUNT == 0) {
+            top += ROW_PITCH;
+            if (slot == HOME_ROW_TILES && shownCount(ui) > HOME_ROW_TILES) {
+                drawRowLimit(canvas, top + 4);
+                top += ROW_LIMIT_HEIGHT;
+            }
+        }
+        drawTile(ui, canvas, slot, top);
     }
     const int rows = (int)((count - 1) / COLUMN_COUNT) + 1;
     if (rows > ROW_COUNT) {
@@ -530,84 +639,183 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
     }
 }
 
-static void drawFooter(const Ui* ui, const Canvas* canvas) {
-    drawBox(canvas, MARGIN, FOOTER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
-    const int right = UI_WIDTH_PX - MARGIN;
-    int left = right;
-    const Catalog* catalog = ui->catalog;
-    char moving[NRO_TITLE_NAME_MAX + 16] = {0};
-    const char* note = ui->message;
-    uint32_t note_color = DIM_TEXT;
-    if (ui->moving) {
-        left = drawButton(canvas, "B", "Cancel", right, FOOTER_MIDDLE, TEXT);
-        drawButton(canvas, "X/A", "Place", left - 36, FOOTER_MIDDLE, TEXT);
-        if (!note) {
-            const Tile* tile = uiCurrentTile(ui);
-            (void)snprintf(moving, sizeof(moving), "Moving %s",
-                           tile ? tile->name : "tile");
-            note = moving;
-            note_color = MOVING;
-        }
-    } else {
-        left = drawButton(canvas, "B", "Exit", right, FOOTER_MIDDLE, TEXT);
-        const Tile* current = uiCurrentTile(ui);
-        if (current && !current->is_self) {
-            left = drawButton(canvas, "A", current->hidden ? "Show" : "Hide",
-                              left - 36, FOOTER_MIDDLE, TEXT);
-        }
-        if (catalog->count > 0 && catalog->order_enabled) {
-            left = drawButton(canvas, "X", "Move", left - 36, FOOTER_MIDDLE,
-                              TEXT);
-        }
-        if (current && !current->is_self) {
-            left = drawButton(canvas, "+", "Delete", left - 36, FOOTER_MIDDLE,
-                              TEXT);
-        }
-        if (catalog->count > 0) {
-            left = drawToggle(canvas, "Y", "Last app first",
-                              catalog->recent_first, catalog->order_enabled,
-                              left - 36);
-            drawToggle(canvas, "-", "Custom order", catalog->order_enabled,
-                       true, left - 36);
-        }
+static void drawDetails(const Ui* ui, const Canvas* canvas) {
+    const Tile* tile = uiCurrentTile(ui);
+    const int left = MARGIN + DETAILS_PADDING;
+    const int right = UI_WIDTH_PX - MARGIN - DETAILS_PADDING;
+    const int first_line = DETAILS_TOP + 28;
+    const int second_line = DETAILS_TOP + 60;
+    if (tile || ui->message) {
+        drawRoundBox(canvas, MARGIN, DETAILS_TOP, CONTENT_WIDTH,
+                     DETAILS_HEIGHT, PANEL_CORNER, PANEL);
     }
-    if (note) {
-        drawLeft(canvas, note, MARGIN, NOTE_MIDDLE, 18,
-                 UI_WIDTH_PX - 2 * MARGIN, note_color);
+    if (tile) {
+        char name[NRO_TITLE_NAME_MAX + 16];
+        (void)snprintf(name, sizeof(name), "%s%s", ui->moving ? "Moving " : "",
+                       tile->name);
+        drawLeft(canvas, name, left, first_line, 22, 860,
+                 ui->moving ? MOVING : TEXT);
+        char id[20];
+        (void)snprintf(id, sizeof(id), "%016llX",
+                       (unsigned long long)tile->title_id);
+        drawRight(canvas, id, right, first_line, 16, 200, DIM_TEXT);
+    }
+    if (ui->message) {
+        drawLeft(canvas, ui->message, left, second_line, 17, right - left,
+                 TEXT);
+    } else if (tile) {
+        const char* kind = tile->is_self   ? "This app"
+                           : tile->is_game ? "Game"
+                                           : "Homebrew";
+        char state[64];
+        if (tile->hidden) {
+            (void)snprintf(state, sizeof(state), "%s, hidden from HOME", kind);
+        } else {
+            (void)snprintf(state, sizeof(state), "%s, position %zu of %zu",
+                           kind, ui->selected + 1, shownCount(ui));
+        }
+        drawLeft(canvas, state, left, second_line, 16, 340, DIM_TEXT);
+        drawRight(canvas, tile->path, right, second_line, 16, 740, DIM_TEXT);
     }
 }
 
-static void drawDeleteDialog(const Canvas* canvas, const Tile* tile) {
+static void drawFooter(const Ui* ui, const Canvas* canvas) {
+    drawBox(canvas, MARGIN, FOOTER_LINE_TOP, CONTENT_WIDTH, 1, LINE);
+    const int gap = 32;
+    int left = UI_WIDTH_PX - MARGIN;
+    if (ui->moving) {
+        left = drawButton(canvas, "B", "Cancel", left, FOOTER_MIDDLE, TEXT);
+        left = drawButton(canvas, "A", "Place", left - gap, FOOTER_MIDDLE, TEXT);
+        left = drawButton(canvas, "ZR", "To the end", left - gap,
+                          FOOTER_MIDDLE, TEXT);
+        drawButton(canvas, "ZL", "To the start", left - gap, FOOTER_MIDDLE,
+                   TEXT);
+        return;
+    }
+    left = drawButton(canvas, "B", "Exit", left, FOOTER_MIDDLE, TEXT);
+    const Tile* tile = uiCurrentTile(ui);
+    if (!tile) {
+        return;
+    }
+    const bool editable = !tile->is_self && !tile->is_game;
+    if (editable) {
+        left = drawButton(canvas, "A", tile->hidden ? "Show" : "Hide",
+                          left - gap, FOOTER_MIDDLE, TEXT);
+    }
+    if (!tile->hidden) {
+        left = drawButton(canvas, "X", "Move", left - gap, FOOTER_MIDDLE, TEXT);
+    }
+    if (editable) {
+        left = drawButton(canvas, "+", "Delete", left - gap, FOOTER_MIDDLE,
+                          TEXT);
+    }
+    drawButton(canvas, "-", "Settings", left - gap, FOOTER_MIDDLE, TEXT);
+}
+
+/* Returns the top of the dialog, centered over the dimmed screen. */
+static int drawDialog(const Canvas* canvas, int height) {
+    const int top = (UI_HEIGHT_PX - height) / 2;
+    dimScreen(canvas);
+    drawRoundBox(canvas, (UI_WIDTH_PX - DIALOG_WIDTH) / 2, top, DIALOG_WIDTH,
+                 height, DIALOG_CORNER, BACKGROUND);
+    return top;
+}
+
+static void drawSetting(const Ui* ui, const Canvas* canvas, UiSetting setting,
+                        int top) {
+    static const char* const texts[UI_SETTING_COUNT][3] = {
+        [UI_SETTING_ORDER] = {"Custom order",
+                              "On: HOME follows the list you arrange here.",
+                              "Off: HOME sorts its tiles by itself."},
+        [UI_SETTING_RECENT] = {"Keep the last played tile first",
+                               "On: it stays in front, as on a standard HOME Menu.",
+                               "Off: it goes back to its place in your list."},
+        [UI_SETTING_RESET] = {"Reset the order",
+                              "Sorts the tiles by last played, as HOME does.",
+                              "Turns off Custom order and forgets your list."},
+    };
+    const Catalog* catalog = ui->catalog;
+    const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2 + 20;
+    const int width = DIALOG_WIDTH - 40;
+    const bool available =
+        setting != UI_SETTING_RECENT || catalog->order_enabled;
+    if (setting == ui->setting) {
+        drawRoundBox(canvas, left, top, width, SETTING_HEIGHT, PANEL_CORNER,
+                     ACCENT);
+        drawRoundBox(canvas, left + 3, top + 3, width - 6, SETTING_HEIGHT - 6,
+                     PANEL_CORNER - 3, PANEL);
+    }
+    drawLeft(canvas, texts[setting][0], left + 24, top + 22, 20, width - 120,
+             available ? TEXT : DIM_TEXT);
+    for (int i = 1; i < 3; i++) {
+        drawLeft(canvas, texts[setting][i], left + 24, top + 25 + 22 * i, 16,
+                 width - 120, DIM_TEXT);
+    }
+    if (setting != UI_SETTING_RESET) {
+        drawSwitch(canvas,
+                   setting == UI_SETTING_ORDER ? catalog->order_enabled
+                                               : catalog->recent_first,
+                   available, left + width - 24, top + SETTING_HEIGHT / 2);
+    }
+}
+
+static void drawSettings(const Ui* ui, const Canvas* canvas) {
+    const int top = drawDialog(canvas, SETTINGS_HEIGHT);
     const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2;
-    const int top = (UI_HEIGHT_PX - DIALOG_HEIGHT) / 2;
+    drawLeft(canvas, "Settings", left + 44, top + 46, 26, 400, TEXT);
+    for (int i = 0; i < UI_SETTING_COUNT; i++) {
+        drawSetting(ui, canvas, (UiSetting)i, top + 84 + i * SETTING_PITCH);
+    }
+    const int middle = top + SETTINGS_HEIGHT - 34;
+    const int close = drawButton(canvas, "B", "Close",
+                                 left + DIALOG_WIDTH - DIALOG_PADDING, middle,
+                                 TEXT);
+    if (ui->setting == UI_SETTING_RESET) {
+        drawButton(canvas, "A", "Reset", close - 32, middle, TEXT);
+    } else if (ui->setting == UI_SETTING_ORDER || ui->catalog->order_enabled) {
+        drawButton(canvas, "A", "Change", close - 32, middle, TEXT);
+    }
+}
+
+static void drawQuestion(const Canvas* canvas, const char* title,
+                         const char* const lines[3], const char* action) {
+    const int top = drawDialog(canvas, DIALOG_HEIGHT);
     const int center = UI_WIDTH_PX / 2;
     const int width = DIALOG_WIDTH - 2 * DIALOG_PADDING;
-    dimScreen(canvas);
-    drawBox(canvas, left, top, DIALOG_WIDTH, DIALOG_HEIGHT, BACKGROUND);
-    drawBox(canvas, left, top, DIALOG_WIDTH, 4, DANGER);
-    char title[NRO_TITLE_NAME_MAX + 16];
-    (void)snprintf(title, sizeof(title), "Delete %s?", tile->name);
     drawCentered(canvas, title, center, top + 48, 26, width, TEXT);
-    drawCentered(canvas, tile->path, center, top + 88, 18, width, DIM_TEXT);
-    drawCentered(canvas,
-                 "The file is removed from the SD card. This cannot be undone.",
-                 center, top + 134, 18, width, TEXT);
-    drawCentered(canvas,
-                 "Other files in its folder, such as saves and settings, stay.",
-                 center, top + 162, 18, width, TEXT);
-    const int cancel = drawButton(canvas, "B", "Cancel",
-                                  left + DIALOG_WIDTH - DIALOG_PADDING,
-                                  top + 224, TEXT);
-    drawButton(canvas, "A", "Delete", cancel - 36, top + 224, TEXT);
+    drawCentered(canvas, lines[0], center, top + 90, 18, width, DIM_TEXT);
+    drawCentered(canvas, lines[1], center, top + 134, 18, width, TEXT);
+    drawCentered(canvas, lines[2], center, top + 162, 18, width, TEXT);
+    const int cancel =
+        drawButton(canvas, "B", "Cancel",
+                   center + DIALOG_WIDTH / 2 - DIALOG_PADDING, top + 226, TEXT);
+    drawButton(canvas, "A", action, cancel - 32, top + 226, DANGER);
+}
+
+static void drawOpenDialog(const Ui* ui, const Canvas* canvas) {
+    const Tile* tile = uiCurrentTile(ui);
+    if (ui->dialog == UI_DIALOG_SETTINGS) {
+        drawSettings(ui, canvas);
+    } else if (ui->dialog == UI_DIALOG_RESET) {
+        static const char* const lines[3] = {
+            "The last played tile comes first, as on a standard HOME Menu.",
+            "Custom order is turned off and your list is forgotten.",
+            "Games, apps and saves are not deleted."};
+        drawQuestion(canvas, "Reset the order of HOME?", lines, "Reset");
+    } else if (ui->dialog == UI_DIALOG_DELETE && tile) {
+        char title[NRO_TITLE_NAME_MAX + 16];
+        (void)snprintf(title, sizeof(title), "Delete %s?", tile->name);
+        const char* const lines[3] = {
+            tile->path,
+            "The file is removed from the SD card. This cannot be undone.",
+            "Other files in its folder, such as saves and settings, stay."};
+        drawQuestion(canvas, title, lines, "Delete");
+    }
 }
 
 static void drawBusy(const Canvas* canvas, const char* title) {
-    const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2;
-    const int top = (UI_HEIGHT_PX - BUSY_HEIGHT) / 2;
+    const int top = drawDialog(canvas, BUSY_HEIGHT);
     const int width = DIALOG_WIDTH - 2 * DIALOG_PADDING;
-    dimScreen(canvas);
-    drawBox(canvas, left, top, DIALOG_WIDTH, BUSY_HEIGHT, BACKGROUND);
-    drawBox(canvas, left, top, DIALOG_WIDTH, 4, ACCENT);
     drawCentered(canvas, title, UI_WIDTH_PX / 2, top + 54, 26, width, TEXT);
     drawCentered(canvas, "Do not close Home Tiles.", UI_WIDTH_PX / 2, top + 100,
                  18, width, DIM_TEXT);
@@ -621,11 +829,9 @@ void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px) {
     }
     drawHeader(&canvas, ui);
     drawGrid(ui, &canvas);
+    drawDetails(ui, &canvas);
     drawFooter(ui, &canvas);
-    const Tile* tile = uiCurrentTile(ui);
-    if (ui->confirming_delete && tile) {
-        drawDeleteDialog(&canvas, tile);
-    }
+    drawOpenDialog(ui, &canvas);
     if (ui->busy) {
         drawBusy(&canvas, ui->busy);
     }

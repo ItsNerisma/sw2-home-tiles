@@ -5,6 +5,7 @@
 #include <switch.h>
 
 #include "manager/catalog.h"
+#include "manager/games.h"
 #include "manager/https.h"
 #include "manager/icons.h"
 #include "manager/plugin_restart.h"
@@ -54,7 +55,7 @@ static void announce(App* app, const char* title, const char* text,
 
 static void toggleSelected(App* app) {
     const Tile* tile = uiCurrentTile(&app->ui);
-    if (!tile) {
+    if (!tile || tile->is_game) {
         return;
     }
     static char title[NRO_TITLE_NAME_MAX + 32];
@@ -66,6 +67,8 @@ static void toggleSelected(App* app) {
     const size_t index = (size_t)(tile - g_catalog.tiles);
     const bool hide = !tile->hidden;
     if (catalogSetHidden(&g_catalog, index, hide)) {
+        /* Hidden tiles are last. Stay on this one, so that A undoes it. */
+        uiSelectTile(&app->ui, index);
         (void)snprintf(title, sizeof(title), "%s %s", tile->name,
                        hide ? "hidden" : "shown");
         announce(app, title, "HOME updates within about 5 seconds.",
@@ -79,7 +82,7 @@ static void toggleSelected(App* app) {
 
 static void askDelete(App* app) {
     const Tile* tile = uiCurrentTile(&app->ui);
-    if (!tile) {
+    if (!tile || tile->is_game) {
         return;
     }
     if (tile->is_self) {
@@ -88,7 +91,7 @@ static void askDelete(App* app) {
         return;
     }
     app->ui.message = NULL;
-    app->ui.confirming_delete = true;
+    app->ui.dialog = UI_DIALOG_DELETE;
 }
 
 static void deleteSelected(App* app) {
@@ -112,7 +115,30 @@ static void deleteSelected(App* app) {
     }
 }
 
+/* Reading every game at startup would take too long with a large library. */
+static void readVisibleGames(const Ui* ui) {
+    size_t first = 0;
+    size_t end = 0;
+    uiVisibleSlots(ui, &first, &end);
+    for (size_t slot = first; slot < end; slot++) {
+        const size_t index = uiTileAt(ui, slot);
+        Tile* tile = &g_catalog.tiles[index];
+        if (!tile->is_game || tile->name[0] != '\0') {
+            continue;
+        }
+        static GameDetails details;
+        if (gamesReadDetails(tile->title_id, &details)) {
+            iconSet(index, details.jpeg, details.jpeg_size);
+        }
+        /* A name also marks the game as read, so that a failure is not
+         * repeated at each image. */
+        (void)snprintf(tile->name, sizeof(tile->name), "%s",
+                       details.name[0] ? details.name : "Unknown game");
+    }
+}
+
 static bool draw(App* app, Framebuffer* framebuffer) {
+    readVisibleGames(&app->ui);
     u32 stride_bytes = 0;
     u32* pixels = framebufferBegin(framebuffer, &stride_bytes);
     if (!pixels) {
@@ -209,22 +235,127 @@ static void setOrderOptions(App* app, bool enabled, bool recent_first) {
 
 static void validateMove(App* app) {
     Ui* ui = &app->ui;
-    if (ui->selected == ui->move_origin) {
+    if (!uiHasMoved(ui)) {
         uiStopMove(ui);
         return;
     }
+    /* Moving a tile is also how to turn the custom order on. */
+    const bool was_enabled = g_catalog.order_enabled;
+    g_catalog.order_enabled = true;
     if (catalogSaveOrder(&g_catalog)) {
         uiStopMove(ui);
         announce(app, "Tile order saved",
                  "The plugin will apply it to HOME.", NotifyType_Success);
     } else {
+        g_catalog.order_enabled = was_enabled;
         announce(app, "Tile order not saved",
                  "The SD card could not be written.", NotifyType_Error);
     }
 }
 
+static void resetOrder(App* app) {
+    static uint32_t last_played[CATALOG_MAX_TILES];
+    if (!gamesReadLastPlayed(&g_catalog, last_played)) {
+        announce(app, "Order not reset", "The play history could not be read.",
+                 NotifyType_Error);
+        return;
+    }
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        if (g_catalog.tiles[i].is_self) {
+            last_played[i] = UINT32_MAX; // Running now.
+        }
+    }
+    if (catalogResetOrder(&g_catalog, last_played)) {
+        app->ui.selected = 0;
+        app->ui.first_row = 0;
+        announce(app, "Order reset", "HOME updates within about 5 seconds.",
+                 NotifyType_Success);
+    } else {
+        announce(app, "Order not reset", "The SD card could not be written.",
+                 NotifyType_Error);
+    }
+}
+
+static void changeSetting(App* app) {
+    const bool enabled = g_catalog.order_enabled;
+    if (app->ui.setting == UI_SETTING_RESET) {
+        app->ui.dialog = UI_DIALOG_RESET;
+    } else if (app->ui.setting == UI_SETTING_ORDER) {
+        setOrderOptions(app, !enabled, g_catalog.recent_first);
+    } else if (enabled) {
+        setOrderOptions(app, true, !g_catalog.recent_first);
+    }
+}
+
+/* In the handlers below, B wins when it is pressed with another button. */
+
+static void handleDialog(App* app, u64 pressed, int dy) {
+    Ui* ui = &app->ui;
+    const UiDialog dialog = ui->dialog;
+    if (dialog == UI_DIALOG_SETTINGS) {
+        if (pressed & (HidNpadButton_B | HidNpadButton_Minus)) {
+            ui->dialog = UI_DIALOG_NONE;
+        } else if (pressed & HidNpadButton_A) {
+            changeSetting(app);
+            if (ui->message) {
+                ui->dialog = UI_DIALOG_NONE; // It is behind the settings.
+            }
+        } else if (dy != 0 && (int)ui->setting + dy >= 0 &&
+                   (int)ui->setting + dy < UI_SETTING_COUNT) {
+            ui->setting = (UiSetting)((int)ui->setting + dy);
+        }
+    } else if (pressed & HidNpadButton_B) {
+        ui->dialog = dialog == UI_DIALOG_RESET ? UI_DIALOG_SETTINGS
+                                               : UI_DIALOG_NONE;
+    } else if (pressed & HidNpadButton_A) {
+        ui->dialog = UI_DIALOG_NONE;
+        if (dialog == UI_DIALOG_RESET) {
+            resetOrder(app);
+        } else {
+            deleteSelected(app);
+        }
+    }
+}
+
+static void handleMove(App* app, u64 pressed, int dx, int dy) {
+    Ui* ui = &app->ui;
+    if (pressed & HidNpadButton_B) {
+        uiCancelMove(ui, &g_catalog);
+        ui->message = NULL;
+    } else if (pressed & (HidNpadButton_X | HidNpadButton_A)) {
+        validateMove(app);
+    } else if (pressed & (HidNpadButton_ZL | HidNpadButton_ZR)) {
+        uiMoveGrabbedToEdge(ui, &g_catalog, (pressed & HidNpadButton_ZR) != 0);
+    } else if (dx || dy) {
+        uiMoveGrabbed(ui, &g_catalog, dx, dy);
+    }
+}
+
+static void handleGrid(App* app, Framebuffer* framebuffer, u64 pressed, int dx,
+                       int dy) {
+    Ui* ui = &app->ui;
+    if (pressed & HidNpadButton_A) {
+        toggleSelected(app);
+    } else if (pressed & HidNpadButton_Plus) {
+        askDelete(app);
+    } else if ((pressed & HidNpadButton_Minus) && g_catalog.count > 0) {
+        ui->message = NULL;
+        ui->setting = UI_SETTING_ORDER;
+        ui->dialog = UI_DIALOG_SETTINGS;
+    } else if (pressed & HidNpadButton_X) {
+        ui->message = NULL;
+        uiStartMove(ui);
+    } else if ((pressed & HidNpadButton_R) && app->update) {
+        installUpdate(app, framebuffer);
+    } else if (pressed & (HidNpadButton_ZL | HidNpadButton_ZR)) {
+        uiMovePage(ui, pressed & HidNpadButton_ZR ? 1 : -1);
+    } else if (dx || dy) {
+        uiMove(ui, dx, dy);
+    }
+}
+
 static void run(App* app, Framebuffer* framebuffer) {
-    /* Only draw what changed: the last image stays on the screen. */
+    /* Only draw after an input: the last image stays on the screen. */
     bool changed = true;
     while (!app->relaunch && appletMainLoop()) {
         changed = pollUpdate(app) || changed;
@@ -244,58 +375,15 @@ static void run(App* app, Framebuffer* framebuffer) {
                        !!(moves & HidNpadButton_AnyLeft);
         const int dy = !!(moves & HidNpadButton_AnyDown) -
                        !!(moves & HidNpadButton_AnyUp);
-        Ui* ui = &app->ui;
-        if (ui->confirming_delete) {
-            changed = (pressed & (HidNpadButton_A | HidNpadButton_B)) != 0;
-            if (changed) {
-                ui->confirming_delete = false;
-                /* B wins when both are pressed. */
-                if (!(pressed & HidNpadButton_B)) {
-                    deleteSelected(app);
-                }
-            }
-            continue;
-        }
-        if (ui->moving) {
-            if (pressed & (HidNpadButton_X | HidNpadButton_A)) {
-                validateMove(app);
-            } else if (pressed & HidNpadButton_B) {
-                uiCancelMove(ui, &g_catalog);
-                ui->message = NULL;
-            } else if (dx || dy) {
-                uiMoveGrabbed(ui, &g_catalog, dx, dy);
-            }
-            changed = (pressed != 0 || dx != 0 || dy != 0);
-            continue;
-        }
-        if (pressed & HidNpadButton_B) {
+        changed = pressed != 0 || dx != 0 || dy != 0;
+        if (app->ui.dialog != UI_DIALOG_NONE) {
+            handleDialog(app, pressed, dy);
+        } else if (app->ui.moving) {
+            handleMove(app, pressed, dx, dy);
+        } else if (pressed & HidNpadButton_B) {
             return;
-        }
-        if (pressed & HidNpadButton_A) {
-            toggleSelected(app);
-            changed = true;
-        } else if (pressed & HidNpadButton_Plus) {
-            askDelete(app);
-            changed = true;
-        } else if ((pressed & HidNpadButton_Minus) && g_catalog.count > 0) {
-            setOrderOptions(app, !g_catalog.order_enabled, g_catalog.recent_first);
-            changed = true;
-        } else if ((pressed & HidNpadButton_Y) && g_catalog.order_enabled) {
-            setOrderOptions(app, true, !g_catalog.recent_first);
-            changed = true;
-        } else if ((pressed & HidNpadButton_X) && g_catalog.order_enabled &&
-                   g_catalog.count > 0) {
-            ui->message = NULL;
-            uiStartMove(ui);
-            changed = true;
-        } else if ((pressed & HidNpadButton_R) && app->update) {
-            installUpdate(app, framebuffer);
-            changed = true;
-        } else if (dx || dy) {
-            uiMove(ui, dx, dy);
-            changed = true;
         } else {
-            changed = false;
+            handleGrid(app, framebuffer, pressed, dx, dy);
         }
     }
 }
@@ -321,18 +409,26 @@ static bool openFonts(void) {
 
 int main(int argc, char** argv) {
     static App app;
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&app.pad);
+    /* With a single player allowed, HID disconnects any second controller,
+     * including the virtual one that khtools connects. */
+    padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+    padInitializeAny(&app.pad);
     padRepeaterInitialize(&app.repeater, REPEAT_DELAY_FRAMES,
                           REPEAT_INTERVAL_FRAMES);
     app.ui.catalog = &g_catalog;
     app.ui.version = "v" HOME_TILES_VERSION;
     app.own_path = argc > 0 && titlePathIsNro(argv[0]) ? argv[0] : NULL;
-    if (!catalogLoad(&g_catalog, argc > 0 ? argv[0] : NULL) &&
-        g_catalog.count > 0) {
+    static HomeListing home;
+    const bool listed = gamesInitialize() && gamesListHome(&home);
+    const bool loaded = catalogLoad(&g_catalog, argc > 0 ? argv[0] : NULL,
+                                    listed ? &home : NULL);
+    if (g_catalog.count > 0 && !loaded) {
         app.ui.message = "Some files or the tile order could not be read.";
+    } else if (g_catalog.count > 0 && !listed) {
+        app.ui.message = "The games could not be listed. Their places are kept.";
     }
     if (!openFonts()) {
+        gamesExit();
         return 1;
     }
     Framebuffer framebuffer;
@@ -358,5 +454,6 @@ int main(int argc, char** argv) {
         framebufferClose(&framebuffer);
     }
     plExit();
+    gamesExit();
     return R_SUCCEEDED(rc) ? 0 : 1;
 }

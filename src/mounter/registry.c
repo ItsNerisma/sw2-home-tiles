@@ -135,7 +135,18 @@ static Result pushApplicationRecord(uint64_t title_id,
     );
 }
 
-bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
+static void addGame(RegistryMenu* menu, uint64_t title_id, uint32_t position) {
+    for (size_t i = 0; i < menu->game_count; i++) {
+        menu->duplicate |= menu->games[i].title_id == title_id;
+    }
+    if (menu->game_count == TILE_ORDER_MAX_GAMES) {
+        menu->games_incomplete = true;
+        return;
+    }
+    menu->games[menu->game_count++] = (RegistryGame){title_id, position};
+}
+
+bool registryListMenu(uint64_t base, RegistryMenu* menu) {
     if (!g_ns_ready) {
         return false;
     }
@@ -158,10 +169,8 @@ bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
             if (index >= 0) {
                 menu->duplicate |= menu->position[index] != 0;
                 menu->position[index] = position;
-            }
-            if (recent_id && id == recent_id) {
-                menu->duplicate |= menu->recent_position != 0;
-                menu->recent_position = position;
+            } else {
+                addGame(menu, id, position);
             }
         }
         offset += count;

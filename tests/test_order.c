@@ -22,6 +22,14 @@ static void expectText(const char* path, const char* expected) {
     assert(length == strlen(expected) && strcmp(text, expected) == 0);
 }
 
+static bool matchesPath(const char* entry, const char* path) {
+    return tileOrderMatches(entry, &(TileOrderItem){.path = path});
+}
+
+static int findPath(const TileOrder* order, const char* path) {
+    return tileOrderFindEntry(order, &(TileOrderItem){.path = path});
+}
+
 static void testParse(void) {
     static TileOrder order;
     assert(tileOrderLoad(&order, "missing.txt") == TILE_ORDER_LOAD_MISSING);
@@ -42,17 +50,16 @@ static void testParse(void) {
     assert(strcmp(order.entries[1].entry, "a/app.nro") == 0);
     assert(strcmp(order.entries[2].entry, "folder/other.NRO") == 0);
 
-    assert(tileOrderMatchesPath("APP.nro", "/switch/x/app.nro"));
-    assert(!tileOrderMatchesPath("app.nro", "/switch/a/other.nro"));
-    assert(tileOrderMatchesPath("a/app.nro", "/switch/A/APP.nro"));
-    assert(tileOrderMatchesPath("/switch/a/app.nro", "/switch/a/app.nro"));
-    assert(tileOrderMatchesPath("sdmc:/switch/a/app.nro",
-                                "/switch/a/app.nro"));
-    assert(!tileOrderMatchesPath("b/app.nro", "/switch/a/app.nro"));
-    assert(tileOrderFindEntry(&order, "/switch/a/app.nro") == 0);
-    assert(tileOrderFindEntry(&order, "/switch/x/app.nro") == 0);
-    assert(tileOrderFindEntry(&order, "/switch/folder/other.NRO") == 2);
-    assert(tileOrderFindEntry(&order, "/switch/none.nro") == -1);
+    assert(matchesPath("APP.nro", "/switch/x/app.nro"));
+    assert(!matchesPath("app.nro", "/switch/a/other.nro"));
+    assert(matchesPath("a/app.nro", "/switch/A/APP.nro"));
+    assert(matchesPath("/switch/a/app.nro", "/switch/a/app.nro"));
+    assert(matchesPath("sdmc:/switch/a/app.nro", "/switch/a/app.nro"));
+    assert(!matchesPath("b/app.nro", "/switch/a/app.nro"));
+    assert(findPath(&order, "/switch/a/app.nro") == 0);
+    assert(findPath(&order, "/switch/x/app.nro") == 0);
+    assert(findPath(&order, "/switch/folder/other.NRO") == 2);
+    assert(findPath(&order, "/switch/none.nro") == -1);
 
     writeText("order.txt", "enabled = Off\napp.nro\n");
     assert(tileOrderLoad(&order, "order.txt") == TILE_ORDER_LOAD_OK);
@@ -85,16 +92,44 @@ static void testDesired(void) {
         {.title_id = 4, .path = "/switch/new-b.nro"},
         {.title_id = 5, .path = "/switch/new-a.nro"},
     };
-    uint64_t ids[TILE_ORDER_MAX_ENTRIES];
-    size_t count = 0;
-    assert(tileOrderBuildDesired(&order, items, 5, ids, TILE_ORDER_MAX_ENTRIES,
-                                 &count));
-    assert(count == 5);
+    size_t indices[5];
+    assert(tileOrderSort(&order, items, 5, indices));
     const uint64_t expected[] = {5, 4, 3, 1, 2};
-    for (size_t i = 0; i < count; i++) {
-        assert(ids[i] == expected[i]);
+    for (size_t i = 0; i < 5; i++) {
+        assert(items[indices[i]].title_id == expected[i]);
     }
+    assert(!tileOrderSort(&order, items, TILE_ORDER_MAX_ITEMS + 1u, indices));
     printf("[PASS] new homebrews first, then listed order\n");
+}
+
+static void testGames(void) {
+    static TileOrder order;
+    writeText("games.txt", "a.nro\n0100C3601518C000\nb.nro\n0100000000001000\n");
+    assert(tileOrderLoad(&order, "games.txt") == TILE_ORDER_LOAD_OK);
+    assert(order.count == 4 && order.has_games);
+    const TileOrderItem items[] = {
+        {.title_id = 0x0100000000001000},
+        {.title_id = 0x0100000000009000},
+        {.title_id = 1, .path = "/switch/b.nro"},
+        {.title_id = 0x0100c3601518c000},
+        {.title_id = 0x0100000000005000},
+        {.title_id = 2, .path = "/switch/a.nro"},
+        {.title_id = 3, .path = "/switch/new.nro"},
+    };
+    size_t indices[7];
+    assert(tileOrderSort(&order, items, 7, indices));
+    /* New homebrew, new games by title ID, then the file. */
+    const size_t expected[] = {6, 4, 1, 5, 3, 2, 0};
+    for (size_t i = 0; i < 7; i++) {
+        assert(indices[i] == expected[i]);
+    }
+    // Only a whole title ID names a game.
+    assert(!tileOrderMatches("0100c3601518c00", &items[3]));
+    assert(!tileOrderMatches("a.nro", &items[3]));
+    writeText("games.txt", "a.nro\n0100c3601518c000.nro\n");
+    assert(tileOrderLoad(&order, "games.txt") == TILE_ORDER_LOAD_OK);
+    assert(!order.has_games);
+    printf("[PASS] games and homebrews share one list\n");
 }
 
 static void testTouches(void) {
@@ -124,8 +159,8 @@ static void testSave(void) {
     strcpy(order.entries[1].entry, "b.nro");
     assert(tileOrderSave(&order, "saved.txt", "saved.tmp"));
     expectText("saved.txt",
-               "# Managed by sw2-home-tiles. Each line is a homebrew before "
-               "the games.\n"
+               "# Managed by sw2-home-tiles. One HOME tile per line, in "
+               "order. Games are listed by title ID.\n"
                "position=before\n\n"
                "a/app.nro\nb.nro\n");
     static TileOrder read;
@@ -140,6 +175,7 @@ int main(void) {
     assert(mkdtemp(root) && chdir(root) == 0);
     testParse();
     testDesired();
+    testGames();
     testTouches();
     testSave();
     return 0;

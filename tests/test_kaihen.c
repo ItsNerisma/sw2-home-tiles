@@ -53,8 +53,7 @@ size_t registryListMounterTitles(uint64_t min, uint64_t max, MounterTitleRecord*
     return duplicate ? 2 : 1;
 }
 
-bool registryListMenu(uint64_t base, uint64_t recent_id, RegistryMenu* menu) {
-    (void)recent_id;
+bool registryListMenu(uint64_t base, RegistryMenu* menu) {
     assert(base == MOUNTER_TITLE_ID_BASE);
     memset(menu, 0, sizeof(*menu));
     return !ns_failed;

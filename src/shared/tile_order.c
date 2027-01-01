@@ -12,7 +12,7 @@
 #include <switch.h>
 #endif
 
-static bool commitSd(void) {
+bool tileOrderCommit(void) {
 #if defined(__SWITCH__)
     return R_SUCCEEDED(fsdevCommitDevice("sdmc"));
 #else
@@ -47,10 +47,7 @@ static bool relativePath(const char* path, const char** out, size_t* length) {
     return false;
 }
 
-bool tileOrderMatchesPath(const char* entry, const char* tile_path) {
-    if (!entry || !tile_path || entry[0] == '\0') {
-        return false;
-    }
+static bool matchesPath(const char* entry, const char* tile_path) {
     if (strchr(entry, '/') == NULL) {
         return strcasecmp(entry, baseName(tile_path)) == 0;
     }
@@ -74,13 +71,35 @@ bool tileOrderMatchesPath(const char* entry, const char* tile_path) {
            strncasecmp(without_slash, relative, relative_len) == 0;
 }
 
-int tileOrderFindEntry(const TileOrder* order, const char* tile_path) {
+static bool parseGame(const char* entry, uint64_t* title_id) {
+    return titleIdParse16(entry, strlen(entry), title_id);
+}
+
+bool tileOrderMatches(const char* entry, const TileOrderItem* item) {
+    if (!entry || entry[0] == '\0') {
+        return false;
+    }
+    if (item->path) {
+        return matchesPath(entry, item->path);
+    }
+    uint64_t title_id = 0;
+    return parseGame(entry, &title_id) && title_id == item->title_id;
+}
+
+int tileOrderFindEntry(const TileOrder* order, const TileOrderItem* item) {
     for (size_t i = 0; i < order->count; i++) {
-        if (tileOrderMatchesPath(order->entries[i].entry, tile_path)) {
+        if (tileOrderMatches(order->entries[i].entry, item)) {
             return (int)i;
         }
     }
     return -1;
+}
+
+void tileOrderClear(TileOrder* order) {
+    order->count = 0;
+    order->has_games = false;
+    order->disabled = false;
+    order->recent_first = true;
 }
 
 bool tileOrderAdd(TileOrder* order, const char* entry) {
@@ -98,6 +117,8 @@ bool tileOrderAdd(TileOrder* order, const char* entry) {
     }
     memcpy(order->entries[order->count].entry, entry, length + 1u);
     order->count++;
+    uint64_t title_id = 0;
+    order->has_games |= parseGame(entry, &title_id);
     return true;
 }
 
@@ -121,9 +142,7 @@ static const char* settingValue(const char* line, const char* key) {
 }
 
 TileOrderLoadResult tileOrderLoad(TileOrder* order, const char* path) {
-    order->count = 0;
-    order->disabled = false;
-    order->recent_first = true;
+    tileOrderClear(order);
     FILE* file = fopen(path, "rb");
     if (!file) {
         return errno == ENOENT ? TILE_ORDER_LOAD_MISSING
@@ -134,9 +153,7 @@ TileOrderLoadResult tileOrderLoad(TileOrder* order, const char* path) {
 }
 
 bool tileOrderRead(TileOrder* order, FILE* file) {
-    order->count = 0;
-    order->disabled = false;
-    order->recent_first = true;
+    tileOrderClear(order);
     bool ok = true;
     for (bool first = true; ok; first = false) {
         char line[NRO_TITLE_PATH_MAX];
@@ -179,53 +196,58 @@ bool tileOrderRead(TileOrder* order, FILE* file) {
     return ok;
 }
 
-static int comparePathStrings(const char* left, const char* right) {
-    const int order = strcasecmp(left, right);
-    return order != 0 ? order : strcmp(left, right);
-}
-
-static void sortItemIndices(const TileOrderItem* items, size_t* indices,
-                            size_t count, const TileOrder* order) {
-    int ranks[TILE_ORDER_MAX_ENTRIES];
-    for (size_t i = 0; i < count; i++) {
-        ranks[i] = tileOrderFindEntry(order, items[i].path);
-    }
-    for (size_t i = 1; i < count; i++) {
-        const size_t current = indices[i];
-        const int current_entry = ranks[current];
-        size_t j = i;
-        while (j > 0) {
-            const size_t previous = indices[j - 1];
-            const int previous_entry = ranks[previous];
-            // Unlisted paths have rank -1, ahead of all saved entries.
-            if (current_entry > previous_entry ||
-                (current_entry == previous_entry &&
-                 comparePathStrings(items[current].path, items[previous].path) >= 0)) {
-                break;
-            }
-            indices[j] = previous;
-            j--;
-        }
-        indices[j] = current;
-    }
-}
-
-bool tileOrderBuildDesired(const TileOrder* order,
-                           const TileOrderItem* items, size_t item_count,
-                           uint64_t* out_ids, size_t out_cap, size_t* out_count) {
-    if (!order || !items || !out_ids || !out_count ||
-        item_count > TILE_ORDER_MAX_ENTRIES || item_count > out_cap) {
+bool tileOrderSaveOnce(const uint64_t* title_ids, size_t count) {
+    FILE* file = fopen(TILE_ORDER_ONCE_PATH, "wb");
+    if (!file) {
         return false;
     }
-    size_t indices[TILE_ORDER_MAX_ENTRIES];
-    for (size_t i = 0; i < item_count; i++) {
-        indices[i] = i;
+    bool ok = true;
+    for (size_t i = 0; i < count && ok; i++) {
+        ok = fprintf(file, "%016llx\n", (unsigned long long)title_ids[i]) > 0;
     }
-    sortItemIndices(items, indices, item_count, order);
-    for (size_t i = 0; i < item_count; i++) {
-        out_ids[i] = items[indices[i]].title_id;
+    ok = fclose(file) == 0 && ok && tileOrderCommit();
+    if (!ok) {
+        (void)remove(TILE_ORDER_ONCE_PATH);
     }
-    *out_count = item_count;
+    return ok;
+}
+
+static int compareItems(const TileOrderItem* left, const TileOrderItem* right) {
+    if (left->path && right->path) {
+        const int order = strcasecmp(left->path, right->path);
+        return order != 0 ? order : strcmp(left->path, right->path);
+    }
+    if (left->path || right->path) {
+        return left->path ? -1 : 1;
+    }
+    return (left->title_id > right->title_id) -
+           (left->title_id < right->title_id);
+}
+
+bool tileOrderSort(const TileOrder* order, const TileOrderItem* items,
+                   size_t count, size_t* out_indices) {
+    if (!order || !items || !out_indices || count > TILE_ORDER_MAX_ITEMS) {
+        return false;
+    }
+    static int ranks[TILE_ORDER_MAX_ITEMS];
+    for (size_t i = 0; i < count; i++) {
+        ranks[i] = tileOrderFindEntry(order, &items[i]);
+    }
+    for (size_t i = 0; i < count; i++) {
+        size_t j = i;
+        while (j > 0) {
+            const size_t previous = out_indices[j - 1];
+            // Unlisted items have rank -1, ahead of all saved entries.
+            if (ranks[i] > ranks[previous] ||
+                (ranks[i] == ranks[previous] &&
+                 compareItems(&items[i], &items[previous]) >= 0)) {
+                break;
+            }
+            out_indices[j] = previous;
+            j--;
+        }
+        out_indices[j] = i;
+    }
     return true;
 }
 
@@ -234,7 +256,8 @@ bool tileOrderPlanTouches(const uint32_t* positions, size_t count,
     if (!positions || !out_count || count > TILE_ORDER_MAX_ENTRIES) {
         return false;
     }
-    bool occupied[TILE_ORDER_MAX_ENTRIES] = {false};
+    static bool occupied[TILE_ORDER_MAX_ENTRIES];
+    memset(occupied, 0, sizeof(occupied));
     for (size_t i = 0; i < count; i++) {
         const uint32_t pos = positions[i];
         if (!pos) {
@@ -247,8 +270,8 @@ bool tileOrderPlanTouches(const uint32_t* positions, size_t count,
             occupied[pos - 1] = true;
         }
     }
-    /* A tile behind an unrelated game cannot stay in place. Before that
-     * game, keep the longest suffix already in increasing HOME order. */
+    /* A tile behind a title outside the plan cannot stay in place. Before
+     * that title, keep the longest suffix already in increasing HOME order. */
     size_t limit = 0;
     while (limit < count && occupied[limit]) {
         limit++;
@@ -268,8 +291,8 @@ bool tileOrderSave(const TileOrder* order, const char* path,
         return false;
     }
     static const char header[] =
-        "# Managed by sw2-home-tiles. Each line is a homebrew before the "
-        "games.\n";
+        "# Managed by sw2-home-tiles. One HOME tile per line, in order. "
+        "Games are listed by title ID.\n";
     const char* position = order->recent_first ? "after_recent" : "before";
     bool ok = fprintf(file, "%s%sposition=%s\n\n", header,
                       order->disabled ? "enabled=off\n" : "", position) > 0;
@@ -292,7 +315,7 @@ bool tileOrderSave(const TileOrder* order, const char* path,
     if (fclose(file) != 0) {
         ok = false;
     }
-    if (ok && !commitSd()) {
+    if (ok && !tileOrderCommit()) {
         ok = false;
     }
     if (!ok) {
@@ -308,7 +331,7 @@ bool tileOrderSave(const TileOrder* order, const char* path,
             return false;
         }
     }
-    if (!commitSd()) {
+    if (!tileOrderCommit()) {
         return false;
     }
     return true;

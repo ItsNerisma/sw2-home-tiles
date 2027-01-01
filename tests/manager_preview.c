@@ -31,7 +31,22 @@ int main(int argc, char** argv) {
     }
     FILE* out = fopen(argv[2], "wb");
     assert(out && chdir(argv[1]) == 0);
-    (void)catalogLoad(&catalog, NULL);
+    /* Games need the console, so the preview invents some. */
+    static const HomeListing home = {
+        {0x0100c3601518c000, 0x0400f00000008000, 0x0400c3f00006e000,
+         0x0400f0000000a000, 0x01007d8018fe2000},
+        5};
+    (void)catalogLoad(&catalog, NULL, getenv("PREVIEW_GAMES") ? &home : NULL);
+    for (size_t i = 0; i < catalog.count; i++) {
+        Tile* tile = &catalog.tiles[i];
+        if (tile->is_game) {
+            strcpy(tile->name, tile->title_id == home.ids[0]
+                                   ? "Sid Meier's Civilization VII"
+                               : tile->title_id == home.ids[2]
+                                   ? "Mario Kart World"
+                                   : "Palia");
+        }
+    }
 
     Ui ui = {.catalog = &catalog, .version = "v0.5.0"};
     const char* mode = getenv("PREVIEW_MODE");
@@ -41,7 +56,7 @@ int main(int argc, char** argv) {
         uiMove(&ui, 1, 0);
         if (ui.selected == before) {
             uiMove(&ui, 0, 1);
-            for (int column = 0; column < 4; column++) {
+            for (int column = 0; column < 5; column++) {
                 uiMove(&ui, -1, 0);
             }
         }
@@ -50,7 +65,13 @@ int main(int argc, char** argv) {
         uiStartMove(&ui);
         uiMoveGrabbed(&ui, &catalog, 1, 0);
     }
-    ui.confirming_delete = mode && strcmp(mode, "delete") == 0;
+    if (mode && strcmp(mode, "delete") == 0) {
+        ui.dialog = UI_DIALOG_DELETE;
+    } else if (mode && strcmp(mode, "settings") == 0) {
+        ui.dialog = UI_DIALOG_SETTINGS;
+    } else if (mode && strcmp(mode, "reset") == 0) {
+        ui.dialog = UI_DIALOG_RESET;
+    }
     ui.update_tag = mode && strncmp(mode, "update", 6) == 0 ? "v0.6.0" : NULL;
     ui.message = getenv("PREVIEW_MESSAGE");
     ui.busy = mode && strcmp(mode, "update-busy") == 0 ? "Installing v0.6.0"

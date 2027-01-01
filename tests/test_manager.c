@@ -46,7 +46,7 @@ static bool setHidden(const char* path, bool hidden) {
 }
 
 static void testList(void) {
-    assert(!catalogLoad(&g_catalog, NULL) && g_catalog.count == 0);
+    assert(!catalogLoad(&g_catalog, NULL, NULL) && g_catalog.count == 0);
 
     writeText(MOUNTER_IDS_PATH,
               "# comment\n"
@@ -64,7 +64,7 @@ static void testList(void) {
     writeText("switch/own.nro", "x");
     writeText("switch/noname.nro", "x");
     writeText("switch/module.nso", "not an application");
-    assert(catalogLoad(&g_catalog, "sdmc:/switch/OWN.nro"));
+    assert(catalogLoad(&g_catalog, "sdmc:/switch/OWN.nro", NULL));
     assert(g_catalog.count == 5);
     assert(strcmp(g_catalog.tiles[0].name, "app one") == 0);
     assert(strcmp(g_catalog.tiles[1].name, "App Two") == 0);
@@ -98,23 +98,23 @@ static void testMarker(void) {
 static void testHiddenList(void) {
     writeText(MOUNTER_HIDDEN_LIST_PATH,
               "\xef\xbb\xbfZED.nro\r\n# zed.nro\n\n  zed.nro \nother.nro");
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(isHidden("/switch/zed.nro"));
     assert(setHidden("/switch/zed.nro", false));
     expectText(MOUNTER_HIDDEN_LIST_PATH,
                "\xef\xbb\xbf       \r\n# zed.nro\n\n          \nother.nro");
-    assert(catalogLoad(&g_catalog, NULL) && !isHidden("/switch/zed.nro"));
+    assert(catalogLoad(&g_catalog, NULL, NULL) && !isHidden("/switch/zed.nro"));
     printf("[PASS] show a tile listed in hidden.txt\n");
 }
 
 static void testSharedName(void) {
     writeText(MOUNTER_HIDDEN_LIST_PATH, "app.nro\n");
     writeText(MOUNTER_HIDDEN_DIR "/APP.NRO", "");
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(isHidden("/switch/a/app.nro") && isHidden("/switch/b/app.nro"));
 
     assert(setHidden("/switch/a/app.nro", false));
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(!isHidden("/switch/a/app.nro") && isHidden("/switch/b/app.nro"));
     assert(setHidden("/switch/b/app.nro", false));
     assert(!isHidden("/switch/a/app.nro") && !isHidden("/switch/b/app.nro"));
@@ -143,19 +143,19 @@ static void testFailures(void) {
     assert(!catalogSetHidden(&g_catalog, g_catalog.count, true));
 
     assert(rename(MOUNTER_IDS_PATH, MOUNTER_IDS_TMP_PATH) == 0);
-    assert(catalogLoad(&g_catalog, NULL) && g_catalog.count == 5);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.count == 5);
     printf("[PASS] SD card failures\n");
 }
 
 static void testOrder(void) {
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     for (size_t i = 0; i < g_catalog.count; i++) {
         assert(g_catalog.order[i] == i);
     }
     assert(g_catalog.unmatched_count == 0 && !g_catalog.order_enabled);
     assert(g_catalog.recent_first);
     assert(catalogSetOrderOptions(&g_catalog, true, g_catalog.recent_first));
-    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.recent_first);
     for (size_t i = 0; i < g_catalog.count; i++) {
         assert(g_catalog.order[i] == i);
     }
@@ -163,7 +163,7 @@ static void testOrder(void) {
     writeText(MOUNTER_DIR "/order.txt",
               "\xef\xbb\xbf# test\r\nposition=before\r\n"
               "ZED.nro\na/app.nro\nb/app.nro\ngone.nro\n");
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(g_catalog.count == 5 && g_catalog.unmatched_count == 1);
     assert(!g_catalog.recent_first);
     assert(strcmp(g_catalog.unmatched[0], "gone.nro") == 0);
@@ -172,7 +172,7 @@ static void testOrder(void) {
         assert(g_catalog.order[i] == expected[i]);
     }
     assert(catalogSetHidden(&g_catalog, indexOf("/switch/noname.nro"), true));
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(isHidden("/switch/noname.nro"));
     assert(catalogMoveTile(&g_catalog, 0, 2));
     const size_t moved[] = {2, 4, 3, 0, 1};
@@ -181,12 +181,12 @@ static void testOrder(void) {
     }
     assert(catalogSaveOrder(&g_catalog));
     expectText(MOUNTER_DIR "/order.txt",
-               "# Managed by sw2-home-tiles. Each line is a homebrew before "
-               "the games.\n"
+               "# Managed by sw2-home-tiles. One HOME tile per line, in "
+               "order. Games are listed by title ID.\n"
                "position=before\n\n"
                "own.nro\nzed.nro\nnoname.nro\na/app.nro\nb/app.nro\n"
                "gone.nro\n");
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(g_catalog.unmatched_count == 1 &&
            strcmp(g_catalog.unmatched[0], "gone.nro") == 0);
     assert(isHidden("/switch/noname.nro"));
@@ -196,25 +196,148 @@ static void testOrder(void) {
     printf("[PASS] order: new first, insertion, hidden tiles and absent entries\n");
 
     writeText(MOUNTER_DIR "/order.txt", "zed.nro\ngone.nro\nown.nro\n");
-    assert(catalogLoad(&g_catalog, NULL));
+    assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(g_catalog.recent_first && g_catalog.order_enabled);
     assert(catalogSetOrderOptions(&g_catalog, false, true));
-    assert(catalogLoad(&g_catalog, NULL) && !g_catalog.order_enabled);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && !g_catalog.order_enabled);
     assert(g_catalog.recent_first && g_catalog.unmatched_count == 1);
     assert(catalogSetOrderOptions(&g_catalog, true, g_catalog.recent_first));
     expectText(MOUNTER_DIR "/order.txt",
-               "# Managed by sw2-home-tiles. Each line is a homebrew before "
-               "the games.\nposition=after_recent\n\nzed.nro\ngone.nro\nown.nro\n");
-    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+               "# Managed by sw2-home-tiles. One HOME tile per line, in "
+               "order. Games are listed by title ID.\nposition=after_recent\n\nzed.nro\ngone.nro\nown.nro\n");
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.recent_first);
     assert(catalogMoveTile(&g_catalog, 1, 0) && catalogSaveOrder(&g_catalog));
-    assert(catalogLoad(&g_catalog, NULL) && g_catalog.recent_first);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.recent_first);
     assert(catalogSetOrderOptions(&g_catalog, true, false));
-    assert(catalogLoad(&g_catalog, NULL) && !g_catalog.recent_first);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && !g_catalog.recent_first);
+    /* Without the custom order, HOME puts the last app first by itself. */
+    assert(catalogSetOrderOptions(&g_catalog, false, false));
+    assert(g_catalog.recent_first);
+    writeText(MOUNTER_DIR "/order.txt", "enabled=off\nposition=before\nzed.nro\n");
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.recent_first);
+    assert(catalogSetOrderOptions(&g_catalog, true, g_catalog.recent_first));
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.order_enabled &&
+           g_catalog.recent_first);
+    assert(catalogSetOrderOptions(&g_catalog, true, false));
     writeText(MOUNTER_DIR "/order.txt", "position=unknown\n");
     assert(!catalogSetOrderOptions(&g_catalog, true, true));
     assert(!g_catalog.recent_first);
     expectText(MOUNTER_DIR "/order.txt", "position=unknown\n");
     printf("[PASS] last app first: toggle, move, reload and invalid order\n");
+}
+
+static void expectSlots(const uint64_t* ids, size_t count) {
+    assert(g_catalog.count == count);
+    for (size_t i = 0; i < count; i++) {
+        assert(g_catalog.tiles[g_catalog.order[i]].title_id == ids[i]);
+    }
+}
+
+static void testGames(void) {
+    const uint64_t zed = 0x0400f00000000000;
+    const uint64_t a = 0x0400f00000002000;
+    const uint64_t b = 0x0400f00000004000;
+    const uint64_t gone = 0x0400f00000006000;
+    const uint64_t own = 0x0400f00000008000;
+    const uint64_t noname = 0x0400f0000000a000;
+    const uint64_t kart = 0x0400c3f00006e000;
+    const uint64_t civ = 0x0100c3601518c000;
+    const uint64_t added = 0x0100000000001000;
+    static HomeListing home;
+    /* gone has no file: the plugin is about to remove it. */
+    home = (HomeListing){{own, kart, zed, gone, civ, a}, 6};
+    assert(unlink(MOUNTER_DIR "/order.txt") == 0);
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    const uint64_t like_home[] = {own, kart, zed, civ, a, b, noname};
+    expectSlots(like_home, 7);
+
+    const size_t game = g_catalog.order[1];
+    assert(g_catalog.tiles[game].is_game);
+    assert(!catalogSetHidden(&g_catalog, game, true));
+    assert(!catalogDelete(&g_catalog, game));
+    writeText(MOUNTER_HIDDEN_DIR "/0400c3f00006e000", "");
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    assert(!g_catalog.tiles[g_catalog.order[1]].hidden);
+    assert(unlink(MOUNTER_HIDDEN_DIR "/0400c3f00006e000") == 0);
+
+    /* Turning the order on keeps what HOME shows. */
+    assert(catalogSetOrderOptions(&g_catalog, true, true));
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    expectSlots(like_home, 7);
+    assert(catalogMoveTile(&g_catalog, 3, 0) && catalogSaveOrder(&g_catalog));
+    expectText(MOUNTER_DIR "/order.txt",
+               "# Managed by sw2-home-tiles. One HOME tile per line, in "
+               "order. Games are listed by title ID.\n"
+               "position=after_recent\n\n"
+               "0100c3601518c000\nown.nro\n0400c3f00006e000\nzed.nro\n"
+               "a/app.nro\nb/app.nro\nnoname.nro\n");
+
+    /* A removed game keeps its place, and a new one comes first. */
+    home = (HomeListing){{zed, civ, own, added}, 4};
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    const uint64_t changed[] = {added, civ, own, zed, a, b, noname};
+    expectSlots(changed, 7);
+    assert(catalogSaveOrder(&g_catalog));
+    home = (HomeListing){{zed, civ, own, added, kart}, 5};
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    const uint64_t restored[] = {added, civ, own, kart, zed, a, b, noname};
+    expectSlots(restored, 8);
+
+    /* The list of games cannot be read: saving must not lose their places. */
+    assert(catalogLoad(&g_catalog, NULL, NULL));
+    assert(g_catalog.count == 5 && g_catalog.unmatched_count == 3);
+    assert(catalogSaveOrder(&g_catalog));
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    expectSlots(restored, 8);
+
+    /* A list saved before games could be moved. */
+    writeText(MOUNTER_DIR "/order.txt", "zed.nro\nown.nro\n");
+    assert(catalogLoad(&g_catalog, NULL, &home));
+    const uint64_t old[] = {a, b, noname, zed, own, civ, added, kart};
+    expectSlots(old, 8);
+    printf("[PASS] games: order, absence, new games and refusals\n");
+}
+
+static void testReset(void) {
+    const uint64_t zed = 0x0400f00000000000;
+    const uint64_t own = 0x0400f00000008000;
+    const uint64_t kart = 0x0400c3f00006e000;
+    const uint64_t civ = 0x0100c3601518c000;
+    static HomeListing home;
+    home = (HomeListing){{zed, kart, own, civ}, 4};
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=before\nzed.nro\ngone.nro\n0400c3f00006e000\n"
+              "own.nro\na/app.nro\nb/app.nro\nnoname.nro\n"
+              "0100c3601518c000\n");
+    assert(catalogLoad(&g_catalog, NULL, &home) && g_catalog.count == 7);
+    static uint32_t last_played[CATALOG_MAX_TILES];
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        const uint64_t id = g_catalog.tiles[i].title_id;
+        last_played[i] = id == civ ? 9 : id == own ? 30 : 0;
+    }
+
+    /* A folder in place of the file makes the first write fail. */
+    assert(mkdir(TILE_ORDER_ONCE_PATH, 0700) == 0);
+    assert(!catalogResetOrder(&g_catalog, last_played));
+    assert(g_catalog.order_enabled && g_catalog.unmatched_count == 1 &&
+           access(MOUNTER_DIR "/order.txt", F_OK) == 0);
+    assert(rmdir(TILE_ORDER_ONCE_PATH) == 0);
+
+    assert(catalogResetOrder(&g_catalog, last_played));
+    const uint64_t a = 0x0400f00000002000;
+    const uint64_t b = 0x0400f00000004000;
+    const uint64_t noname = 0x0400f0000000a000;
+    const uint64_t sorted[] = {own, civ, zed, kart, a, b, noname};
+    expectSlots(sorted, 7);
+    assert(!g_catalog.order_enabled && g_catalog.recent_first &&
+           g_catalog.unmatched_count == 0);
+    expectText(TILE_ORDER_ONCE_PATH,
+               "0400f00000008000\n0100c3601518c000\n0400f00000000000\n"
+               "0400c3f00006e000\n0400f00000002000\n0400f00000004000\n"
+               "0400f0000000a000\n");
+    assert(access(MOUNTER_DIR "/order.txt", F_OK) != 0);
+    assert(unlink(TILE_ORDER_ONCE_PATH) == 0);
+    printf("[PASS] reset: last played first, failure and forgotten list\n");
 }
 
 static void testDelete(void) {
@@ -229,8 +352,7 @@ static void testDelete(void) {
     writeText("switch/keep/save.dat", "x");
     writeText("switch/solo/solo.nro", "x");
     writeText("outside.nro", "x");
-    assert(unlink(MOUNTER_DIR "/order.txt") == 0);
-    assert(catalogLoad(&g_catalog, "sdmc:/switch/own.nro"));
+    assert(catalogLoad(&g_catalog, "sdmc:/switch/own.nro", NULL));
     assert(g_catalog.count == 5);
 
     assert(!catalogDelete(&g_catalog, g_catalog.count));
@@ -264,12 +386,19 @@ static void testDelete(void) {
     }
     printf("[PASS] delete: refusals, failure, hidden marker and order\n");
 
+    /* An absent entry survives the tile it followed. */
+    writeText(MOUNTER_DIR "/order.txt",
+              "own.nro\nkeep.nro\n0100000000001000\nsolo.nro\n");
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.count == 4);
+
     assert(catalogDelete(&g_catalog, indexOf("/switch/keep/keep.nro")));
     assert(access("switch/keep/keep.nro", F_OK) != 0);
     assert(access("switch/keep/save.dat", F_OK) == 0);
+    assert(g_catalog.unmatched_count == 1 &&
+           g_catalog.unmatched_after[0] == indexOf("/switch/own.nro"));
     assert(catalogDelete(&g_catalog, indexOf("/switch/solo/solo.nro")));
     assert(access("switch/solo", F_OK) != 0);
-    assert(catalogLoad(&g_catalog, NULL) && g_catalog.count == 2);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.count == 2);
     printf("[PASS] delete: other files stay, an empty folder goes\n");
 
     /* Removed by another program since the list was read. */
@@ -293,6 +422,8 @@ int main(void) {
     testSharedName();
     testFailures();
     testOrder();
+    testGames();
+    testReset();
     testDelete();
     return 0;
 }

@@ -39,6 +39,11 @@ static inline int titleIdIndexFor(uint64_t base, uint64_t title_id) {
 #define TITLE_ID_FROM_INDEX(index) \
     titleIdForIndex(MOUNTER_TITLE_ID_BASE, (index))
 
+/* True for the ids of the mounter's Home Tiles bank. */
+static inline bool titleIdIsMounter(uint64_t title_id) {
+    return titleIdIndexFor(MOUNTER_TITLE_ID_BASE, title_id) >= 0;
+}
+
 static inline void titleIdFormat(uint64_t title_id, char out[17]) {
     static const char digits[] = "0123456789abcdef";
     for (unsigned i = 0; i < 16u; i++) {

@@ -21,6 +21,7 @@ static RegistryMenu g_menu;
 static bool g_reserved[SLOT_COUNT];
 static bool g_registry_ready;
 static bool g_started;
+static bool g_start_checked;
 static unsigned g_quick_polls;
 static uint64_t g_title_base = MOUNTER_TITLE_ID_BASE;
 
@@ -62,13 +63,15 @@ bool homeStart(void) {
                           with_nso ? classifyNso : NULL)) {
         return false;
     }
+    homeOrderStart();
+    g_start_checked = false;
     memset(g_reserved, 0, sizeof(g_reserved));
     g_quick_polls = 0;
     g_started = true;
     return true;
 }
 
-static bool snapshot(uint64_t recent_id) {
+static bool snapshot(void) {
     if (!g_registry_ready) {
         g_registry_ready = registryInitialize();
         if (!g_registry_ready) {
@@ -84,7 +87,7 @@ static bool snapshot(uint64_t recent_id) {
     const uint8_t required =
         (uint8_t)(1u << REGISTRY_STORAGE_BUILTIN_USER);
     if ((report.opened_mask & required) != required || report.incomplete ||
-        !registryListMenu(g_title_base, recent_id, &g_menu)) {
+        !registryListMenu(g_title_base, &g_menu)) {
         return false;
     }
     memset(g_installed, 0, sizeof(g_installed));
@@ -112,7 +115,12 @@ uint32_t homePoll(uint64_t running_id, bool allow_install) {
     if (!g_started) {
         return 5000;
     }
-    const bool ready = snapshot(homeOrderObserve(running_id));
+    homeOrderObserve(running_id);
+    const bool ready = snapshot();
+    if (ready && !g_start_checked) {
+        homeOrderCheckStart(&g_menu, g_installed);
+        g_start_checked = true;
+    }
     titlesPoll(g_reserved, ready);
     if (titlesFlush() && titlesCanReconcile() && ready && allow_install) {
         const bool changed = installPoll(running_id, g_installed);
@@ -131,6 +139,7 @@ void homeStop(uint64_t running_id) {
     if (!g_started) {
         return;
     }
+    homeOrderSave(g_title_base);
     installStop(running_id);
     homeOrderStop();
     if (g_registry_ready) {
