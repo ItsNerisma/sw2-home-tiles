@@ -49,9 +49,14 @@ static bool candidateSeen(const DonorCandidate* candidates, size_t count,
     return false;
 }
 
-/* Lists the native Switch 2 applications (04...) of every user-installable
- * storage. quiet is for the repeated listing of donorInstalledFingerprint. */
-static size_t collectCandidates(bool quiet) {
+static bool hasSwitch2Id(u64 program_id) {
+    return (program_id >> 56u) == 0x04u;
+}
+
+/* Lists the applications of every user-installable storage: those with a
+ * Switch 2 id (04...), or all the others. quiet is for listings repeated on
+ * every poll. */
+static size_t collectCandidates(bool switch2, bool quiet) {
     static const NcmStorageId storages[] = {
         NcmStorageId_BuiltInUser,
         NcmStorageId_SdCard,
@@ -102,7 +107,7 @@ static size_t collectCandidates(bool quiet) {
         for (s32 i = 0; i < written && count < DONOR_MAX_CANDIDATES; i++) {
             const u64 program_id = g_listed[i].application_id;
             const u8 storage_id = (u8)storages[s];
-            if ((program_id >> 56u) != 0x04u ||
+            if (hasSwitch2Id(program_id) != switch2 ||
                 candidateSeen(g_candidates, count, program_id, storage_id)) {
                 continue;
             }
@@ -115,12 +120,7 @@ static size_t collectCandidates(bool quiet) {
     return count;
 }
 
-uint64_t donorInstalledFingerprint(void) {
-    if (R_FAILED(ncmInitialize())) {
-        return 0;
-    }
-    const size_t count = collectCandidates(true);
-    ncmExit();
+static uint64_t fingerprintCandidates(size_t count) {
     /* FNV-1a, one step per title rather than per byte. */
     uint64_t hash = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < count; i++) {
@@ -128,6 +128,15 @@ uint64_t donorInstalledFingerprint(void) {
         hash = (hash ^ g_candidates[i].storage_id) * 0x100000001b3ull;
     }
     return count == 0u ? 0u : hash | 1u;
+}
+
+uint64_t donorInstalledFingerprint(void) {
+    if (R_FAILED(ncmInitialize())) {
+        return 0;
+    }
+    const size_t count = collectCandidates(true, true);
+    ncmExit();
+    return fingerprintCandidates(count);
 }
 
 static Result openLoaderRoot(Handle* out) {
@@ -308,7 +317,7 @@ bool donorFetchInstalled(DonorNpdm* out) {
         logLine("donor: ncm unavailable: 0x%x", (unsigned)rc);
         return false;
     }
-    const size_t count = collectCandidates(false);
+    const size_t count = collectCandidates(true, false);
     if (count == 0u) {
         logLine("donor: no installed Switch 2 application found");
         ncmExit();
@@ -362,4 +371,50 @@ bool donorFetchInstalled(DonorNpdm* out) {
                 count);
     }
     return found;
+}
+
+void donorLogSkipped(void) {
+    static uint64_t logged;
+    static DonorNpdm ignored;
+    if (R_FAILED(ncmInitialize())) {
+        return;
+    }
+    const size_t count = collectCandidates(false, true);
+    ncmExit();
+    const uint64_t titles = fingerprintCandidates(count);
+    if (titles == logged) {
+        return;
+    }
+    logged = titles;
+
+    Handle loader_root = INVALID_HANDLE;
+    for (size_t i = 0; i < count; i++) {
+        const u64 program_id = g_candidates[i].program_id;
+        const u8 storage_id = g_candidates[i].storage_id;
+        logLine("donor: skipped 0x%016llx (storage %u): not a Switch 2 "
+                "title id", (unsigned long long)program_id,
+                (unsigned)storage_id);
+        /* Downloaded titles need their ticket to open. A game card does not,
+         * and a Switch 2 Edition card may hold a Switch 2 program under the
+         * id of the Switch 1 game. */
+        if (storage_id != (u8)NcmStorageId_GameCard) {
+            continue;
+        }
+        if (loader_root == INVALID_HANDLE) {
+            const Result rc = openLoaderRoot(&loader_root);
+            if (R_FAILED(rc)) {
+                logLine("donor: Loader root unavailable: 0x%x", (unsigned)rc);
+                continue;
+            }
+        }
+        const bool usable = tryInstalledTitle(loader_root, program_id,
+                                              storage_id, &ignored);
+        logLine("donor: game card 0x%016llx: %s (diagnostic only, not used)",
+                (unsigned long long)program_id,
+                usable ? "holds a usable Switch 2 program"
+                       : "no usable Switch 2 program");
+    }
+    if (loader_root != INVALID_HANDLE) {
+        svcCloseHandle(loader_root);
+    }
 }

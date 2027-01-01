@@ -140,6 +140,7 @@ static void lookForDonor(void) {
             fsPatchStart();
             return;
         }
+        donorLogSkipped();
     }
     if (!g_state.catalog_started) {
         logLine("plugin: no donor yet, looking for one every %u s",

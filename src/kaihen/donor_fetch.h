@@ -19,3 +19,9 @@ bool donorFetchInstalled(DonorNpdm* out);
  * can be mounted only once until the console restarts. Call it again only
  * when this value changes. */
 uint64_t donorInstalledFingerprint(void);
+
+/* Logs the installed applications that donorFetchInstalled ignores because
+ * they have no Switch 2 title id, and what the inserted game card holds.
+ * Writes again only when these titles change. Never provides a donor and
+ * needs no FS patch. Call it while no application runs. */
+void donorLogSkipped(void);
