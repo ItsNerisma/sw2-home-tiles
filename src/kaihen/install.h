@@ -10,6 +10,10 @@
  * is present; the NRO catalog still works in that case. */
 bool installStart(const char* sd_root);
 
+/* True when a usable donor file is on the SD card. Cheap enough to call on
+ * each poll while there is no donor; installStart then loads the file. */
+bool installDonorOnSd(const char* sd_root);
+
 /* Fetches a donor from an installed Application once the FS patches are
  * ready, saves it beside the SD cache, and prepares the NSO installer. Must
  * run after fsPatchReady(); returns false when no installed Application can

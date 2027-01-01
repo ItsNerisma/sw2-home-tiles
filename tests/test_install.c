@@ -30,6 +30,8 @@ static size_t g_retract_count;
 static size_t g_remove_count;
 static uint64_t g_deleted_id;
 static bool g_fetch_succeeds;
+static bool g_fetch_mounter_host;
+static int g_fetch_calls;
 
 static void writeLe32(uint8_t* p, uint32_t value) {
     p[0] = (uint8_t)(value & 0xFFu);
@@ -53,29 +55,46 @@ static void putService(uint8_t* sac, size_t* at, const char* name,
     *at += length;
 }
 
-static size_t buildDonor(uint8_t* data) {
+static size_t buildDonorLayout(uint8_t* data, uint32_t acid_body_offset,
+                               uint32_t acid_size, uint32_t aci_offset,
+                               uint64_t host, uint64_t id_min,
+                               uint64_t id_max) {
     memset(data, 0, 0x600u);
     memcpy(data, "META", 4u);
-    writeLe32(data + 0x70u, 0x400u);
+    writeLe32(data + 0x70u, aci_offset);
     writeLe32(data + 0x74u, 0x200u);
     writeLe32(data + 0x78u, 0x80u);
-    writeLe32(data + 0x7Cu, 0x340u);
-    memcpy(data + 0x80u + 0x300u, "ACID", 4u);
-    writeLe32(data + 0x80u + 0x30Cu, 1u);
-    writeLe64(data + 0x80u + 0x310u, 0x0400000000010000ull);
-    writeLe64(data + 0x80u + 0x318u, 0x04FFFFFFFFFFF000ull);
-    memcpy(data + 0x400u, "ACI0", 4u);
-    writeLe64(data + 0x400u + 0x10u, 0x0400E00000100000ull);
-    uint8_t* sac = data + 0x400u + 0x60u;
+    writeLe32(data + 0x7Cu, acid_size);
+    memcpy(data + 0x80u + acid_body_offset, "ACID", 4u);
+    writeLe32(data + 0x80u + acid_body_offset + 0x0Cu, 1u);
+    writeLe64(data + 0x80u + acid_body_offset + 0x10u, id_min);
+    writeLe64(data + 0x80u + acid_body_offset + 0x18u, id_max);
+    memcpy(data + aci_offset, "ACI0", 4u);
+    writeLe64(data + aci_offset + 0x10u, host);
+    uint8_t* sac = data + aci_offset + 0x60u;
     size_t sac_size = 0;
     putService(sac, &sac_size, "fsp-srv", false);
     putService(sac, &sac_size, "ldr:ro", false);
     putService(sac, &sac_size, "bsd:u", false);
-    writeLe32(data + 0x400u + 0x20u, 0x40u);
-    writeLe32(data + 0x400u + 0x24u, 0x1Cu);
-    writeLe32(data + 0x400u + 0x28u, 0x60u);
-    writeLe32(data + 0x400u + 0x2Cu, (uint32_t)sac_size);
+    writeLe32(data + aci_offset + 0x20u, 0x40u);
+    writeLe32(data + aci_offset + 0x24u, 0x1Cu);
+    writeLe32(data + aci_offset + 0x28u, 0x60u);
+    writeLe32(data + aci_offset + 0x2Cu, (uint32_t)sac_size);
     return 0x600u;
+}
+
+static size_t buildDonor(uint8_t* data) {
+    return buildDonorLayout(data, 0x300u, 0x340u, 0x400u,
+                            0x0400E00000100000ull,
+                            0x0400000000010000ull,
+                            0x04FFFFFFFFFFF000ull);
+}
+
+static size_t buildDonorS1(uint8_t* data) {
+    return buildDonorLayout(data, 0x200u, 0x240u, 0x300u,
+                            0x0100E00000100000ull,
+                            0x0100000000010000ull,
+                            0x01FFFFFFFFFFF000ull);
 }
 
 static void writeBytes(const char* path, const void* data, size_t size) {
@@ -95,6 +114,21 @@ static void writeFixtureDonor(void) {
     }
     info[NCA_CODE_INFO_SIGNED_OFFSET] = 1u;
     writeBytes(TEST_CONFIG "/codeinfo.bin", info, sizeof(info));
+}
+
+static void writeFixtureDonorS1Cache(void) {
+    uint8_t donor[0x600];
+    const size_t donor_size = buildDonorS1(donor);
+    writeBytes(TEST_CONFIG "/donor-s1.npdm", donor, donor_size);
+    uint8_t info[NCA_CODE_INFO_BYTES];
+    memset(info, 0, sizeof(info));
+    for (size_t i = 0; i < NCA_CODE_INFO_BYTES; i++) {
+        info[i] = (uint8_t)(i * 19u + 3u);
+    }
+    memset(info + NCA_MARK_MIN_SIGNATURE_BYTES, 0,
+           NCA_MARK_MAX_SIGNATURE_BYTES - NCA_MARK_MIN_SIGNATURE_BYTES);
+    info[NCA_CODE_INFO_SIGNED_OFFSET] = 1u;
+    writeBytes(TEST_CONFIG "/codeinfo-s1.bin", info, sizeof(info));
 }
 
 static void writeNso(const char* path) {
@@ -207,11 +241,15 @@ bool registryRetractTile(uint64_t title_id, char* err, size_t err_cap) {
 /* The real implementation reaches NCM, ES and fsp-ldr; host tests provide
  * the donor that the installed-title search would extract. */
 bool donorFetchInstalled(DonorNpdm* out) {
+    g_fetch_calls++;
     if (!g_fetch_succeeds || !out) {
         return false;
     }
     memset(out, 0, sizeof(*out));
     const size_t donor_size = buildDonor(out->npdm);
+    if (g_fetch_mounter_host) {
+        writeLe64(out->npdm + 0x400u + 0x10u, MOUNTER_TITLE_ID_BASE);
+    }
     assert(npdmInspect(out->npdm, donor_size, &out->info));
     memset(out->code_info, 0, sizeof(out->code_info));
     for (size_t i = 0; i < NCA_CODE_INFO_BYTES; i++) {
@@ -220,8 +258,8 @@ bool donorFetchInstalled(DonorNpdm* out) {
     out->code_info[NCA_CODE_INFO_SIGNED_OFFSET] = 1u;
     out->has_code_info = true;
     out->npdm_size = donor_size;
-    snprintf(out->path, sizeof(out->path),
-             "installed:0x0400c3f00006e000 (storage 4)");
+    snprintf(out->path, sizeof(out->path), "installed:0x%016llx (storage 4)",
+             (unsigned long long)0x0400c3f00006e000ull);
     return true;
 }
 
@@ -391,21 +429,53 @@ static void testConsoleDeletion(void) {
     installStop(0);
 }
 
+static void testSwitch1DonorIgnored(void) {
+    resetMocks();
+    (void)unlink(MOUNTER_IDS_PATH);
+    writeNso("./switch/apps/tool.nso");
+    (void)remove(TEST_CONFIG "/donor.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo.bin");
+    writeFixtureDonorS1Cache();
+    /* A Switch 1 donor on SD never stands in for a Switch 2 donor. */
+    assert(!installStart("."));
+    assert(!installAvailable());
+    g_fetch_succeeds = false;
+    assert(!installAcquire("."));
+    assert(!installAvailable());
+    assert(access(TEST_CONFIG "/donor.npdm", F_OK) != 0);
+    assert(access(TEST_CONFIG "/codeinfo.bin", F_OK) != 0);
+    assert(access(TEST_CONFIG "/donor-s1.npdm", F_OK) == 0);
+    installStop(0);
+    (void)remove(TEST_CONFIG "/donor-s1.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo-s1.bin");
+    (void)unlink(MOUNTER_IDS_PATH);
+    writeFixtureDonor();
+}
+
 static void testNoDonor(void) {
+    resetMocks();
     assert(remove(TEST_CONFIG "/donor.npdm") == 0);
     assert(remove(TEST_CONFIG "/codeinfo.bin") == 0);
+    (void)remove(TEST_CONFIG "/donor-s1.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo-s1.bin");
     assert(!installStart("."));
     assert(!installAvailable());
     assert(installTitleBase() == 0u);
     assert(!installAllowsTitleId(MOUNTER_TITLE_ID_BASE));
     g_fetch_succeeds = false;
+    g_fetch_calls = 0;
     assert(!installAcquire("."));
+    assert(g_fetch_calls == 1);
     assert(!installAvailable());
+    writeFixtureDonor();
 }
 
 static void testAcquireFromInstalled(void) {
+    resetMocks();
     g_fetch_succeeds = true;
+    g_fetch_calls = 0;
     assert(installAcquire("."));
+    assert(g_fetch_calls == 1);
     assert(installAvailable());
     assert(installTitleBase() == MOUNTER_TITLE_ID_BASE);
     struct stat info;
@@ -418,6 +488,75 @@ static void testAcquireFromInstalled(void) {
     // The saved donor is reused on the next start without another search.
     assert(installStart("."));
     assert(installAvailable());
+    installStop(0);
+}
+
+static void testRecoveredFromInstalledThenCached(void) {
+    resetMocks();
+    (void)remove(TEST_CONFIG "/donor.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo.bin");
+    /* Without cache or installed donor, start waits for the acquisition. */
+    assert(!installStart("."));
+    assert(!installAvailable());
+    g_fetch_succeeds = true;
+    g_fetch_calls = 0;
+    assert(installAcquire("."));
+    assert(g_fetch_calls == 1);
+    assert(installTitleBase() == MOUNTER_TITLE_ID_BASE);
+    assert(access(TEST_CONFIG "/donor.npdm", F_OK) == 0);
+    assert(access(TEST_CONFIG "/codeinfo.bin", F_OK) == 0);
+    g_fetch_succeeds = false;
+    installStop(0);
+    /* Once saved, the donor is reused without the installed application. */
+    g_fetch_calls = 0;
+    assert(installStart("."));
+    assert(g_fetch_calls == 0);
+    assert(installAvailable());
+    assert(installTitleBase() == MOUNTER_TITLE_ID_BASE);
+    installStop(0);
+    writeFixtureDonor();
+}
+
+/* A donor file dropped on the SD card while the plugin runs is found by the
+ * poll, then cached so that the file itself can be deleted. */
+static void testDonorFileFoundThenCached(void) {
+    resetMocks();
+    (void)remove(TEST_CONFIG "/donor.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo.bin");
+    assert(!installStart("."));
+    assert(!installDonorOnSd("."));
+    writeFixtureDonor();
+    assert(rename(TEST_CONFIG "/donor.npdm", "switch/main.npdm") == 0);
+    assert(!installDonorOnSd(".")); // Its code_info is missing.
+    assert(rename(TEST_CONFIG "/codeinfo.bin", "switch/codeinfo.bin") == 0);
+    assert(installDonorOnSd("."));
+    g_fetch_calls = 0;
+    assert(installStart("."));
+    installStop(0);
+    assert(remove("switch/main.npdm") == 0);
+    assert(remove("switch/codeinfo.bin") == 0);
+    assert(installStart("."));
+    assert(g_fetch_calls == 0);
+    installStop(0);
+}
+
+static void testMounterHostDonorNormalized(void) {
+    resetMocks();
+    (void)remove(TEST_CONFIG "/donor.npdm");
+    (void)remove(TEST_CONFIG "/codeinfo.bin");
+    g_fetch_succeeds = true;
+    g_fetch_mounter_host = true;
+    assert(!installStart("."));
+    assert(installAcquire("."));
+    assert(installTitleBase() == MOUNTER_TITLE_ID_BASE);
+    assert(installAllowsTitleId(MOUNTER_TITLE_ID_BASE));
+    struct stat info;
+    assert(stat(TEST_CONFIG "/donor.npdm", &info) == 0 && info.st_size == 0x600);
+    g_fetch_succeeds = false;
+    g_fetch_mounter_host = false;
+    installStop(0);
+    assert(installStart("."));
+    assert(installTitleBase() == MOUNTER_TITLE_ID_BASE);
     installStop(0);
 }
 
@@ -436,8 +575,12 @@ int main(void) {
     testNroInstall();
     testAdoptAndRepair();
     testConsoleDeletion();
+    testSwitch1DonorIgnored();
     testNoDonor();
     testAcquireFromInstalled();
+    testRecoveredFromInstalledThenCached();
+    testMounterHostDonorNormalized();
+    testDonorFileFoundThenCached();
     puts("kaiHEN: NSO/NRO install, adoption, repair, deletion and donor tests passed");
     return 0;
 }

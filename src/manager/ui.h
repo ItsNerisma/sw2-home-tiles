@@ -26,6 +26,13 @@ typedef enum {
     UI_SETTING_COUNT,
 } UiSetting;
 
+/* The Switch 2 donor that the plugin needs to create tiles. */
+typedef enum {
+    UI_DONOR_UNKNOWN, /* Not shown. */
+    UI_DONOR_READY,
+    UI_DONOR_MISSING,
+} UiDonor;
+
 /* The grid shows the tiles in catalog order, then the hidden ones. Its slots
  * therefore differ from those of catalog->order. */
 typedef struct {
@@ -34,6 +41,7 @@ typedef struct {
     size_t first_row;    /* The first of the two rows on screen. */
     const char* message; /* With the details of the selected tile, or NULL. */
     const char* version; /* Of this build, in the top right corner, or NULL. */
+    UiDonor donor;
     bool moving;         /* The selected tile is being moved. */
     size_t move_origin;  /* Slot in catalog->order before the move. */
     UiDialog dialog;

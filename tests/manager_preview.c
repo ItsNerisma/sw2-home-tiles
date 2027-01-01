@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
     }
     ui.update_tag = mode && strncmp(mode, "update", 6) == 0 ? "v0.6.0" : NULL;
     ui.message = getenv("PREVIEW_MESSAGE");
+    ui.donor = getenv("PREVIEW_NO_DONOR") ? UI_DONOR_MISSING : UI_DONOR_READY;
     ui.busy = mode && strcmp(mode, "update-busy") == 0 ? "Installing v0.6.0"
                                                       : NULL;
     uiDraw(&ui, pixels, UI_WIDTH_PX);

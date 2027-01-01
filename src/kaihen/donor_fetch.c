@@ -49,10 +49,9 @@ static bool candidateSeen(const DonorCandidate* candidates, size_t count,
     return false;
 }
 
-/* Lists Application records on every user-installable storage. Native
- * Switch 2 titles (04...) are tried before other entries, without assuming
- * which storage holds them. */
-static size_t collectCandidates(void) {
+/* Lists the native Switch 2 applications (04...) of every user-installable
+ * storage. quiet is for the repeated listing of donorInstalledFingerprint. */
+static size_t collectCandidates(bool quiet) {
     static const NcmStorageId storages[] = {
         NcmStorageId_BuiltInUser,
         NcmStorageId_SdCard,
@@ -66,8 +65,10 @@ static size_t collectCandidates(void) {
         NcmContentMetaDatabase db;
         Result rc = ncmOpenContentMetaDatabase(&db, storages[s]);
         if (R_FAILED(rc)) {
-            logLine("donor: storage %u unavailable (0x%x)",
-                    (unsigned)storages[s], (unsigned)rc);
+            if (!quiet) {
+                logLine("donor: storage %u unavailable (0x%x)",
+                        (unsigned)storages[s], (unsigned)rc);
+            }
             continue;
         }
         s32 total = 0;
@@ -76,8 +77,10 @@ static size_t collectCandidates(void) {
             &db, &total, &written, g_listed, DONOR_LISTING_MAX,
             NcmContentMetaType_Application);
         if (R_FAILED(rc)) {
-            logLine("donor: list on storage %u failed (0x%x)",
-                    (unsigned)storages[s], (unsigned)rc);
+            if (!quiet) {
+                logLine("donor: list on storage %u failed (0x%x)",
+                        (unsigned)storages[s], (unsigned)rc);
+            }
             ncmContentMetaDatabaseClose(&db);
             continue;
         }
@@ -87,17 +90,19 @@ static size_t collectCandidates(void) {
         if (written > (s32)DONOR_LISTING_MAX) {
             written = (s32)DONOR_LISTING_MAX;
         }
-        if (written < total && written == (s32)DONOR_LISTING_MAX) {
+        if (!quiet && written < total && written == (s32)DONOR_LISTING_MAX) {
             logLine("donor: %d entries on storage %u, only the first %u "
                     "are considered", (int)total, (unsigned)storages[s],
                     (unsigned)DONOR_LISTING_MAX);
         }
-        logLine("donor: scanned %d installed application(s) on storage %u",
-                (int)written, (unsigned)storages[s]);
+        if (!quiet) {
+            logLine("donor: scanned %d installed application(s) on "
+                    "storage %u", (int)written, (unsigned)storages[s]);
+        }
         for (s32 i = 0; i < written && count < DONOR_MAX_CANDIDATES; i++) {
             const u64 program_id = g_listed[i].application_id;
             const u8 storage_id = (u8)storages[s];
-            if (program_id == 0u ||
+            if ((program_id >> 56u) != 0x04u ||
                 candidateSeen(g_candidates, count, program_id, storage_id)) {
                 continue;
             }
@@ -108,6 +113,21 @@ static size_t collectCandidates(void) {
         ncmContentMetaDatabaseClose(&db);
     }
     return count;
+}
+
+uint64_t donorInstalledFingerprint(void) {
+    if (R_FAILED(ncmInitialize())) {
+        return 0;
+    }
+    const size_t count = collectCandidates(true);
+    ncmExit();
+    /* FNV-1a, one step per title rather than per byte. */
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < count; i++) {
+        hash = (hash ^ g_candidates[i].program_id) * 0x100000001b3ull;
+        hash = (hash ^ g_candidates[i].storage_id) * 0x100000001b3ull;
+    }
+    return count == 0u ? 0u : hash | 1u;
 }
 
 static Result openLoaderRoot(Handle* out) {
@@ -206,16 +226,18 @@ static bool readDonorNpdm(FsFileSystem* code, u64 program_id, u8 storage_id,
         return false;
     }
     logLine("donor: installed 0x%016llx: NPDM %s layout, flags 0x%x, "
-            "region %u, range 0x%016llx..0x%016llx, fsp-srv %u",
+            "region %u, host 0x%016llx, range 0x%016llx..0x%016llx, "
+            "fsp-srv %u",
             (unsigned long long)program_id,
             info.is_switch2_layout ? "Switch 2" : "Switch 1",
             (unsigned)info.acid_flags, (unsigned)info.memory_region,
+            (unsigned long long)info.host_program_id,
             (unsigned long long)info.program_id_min,
             (unsigned long long)info.program_id_max,
             info.has_fsp_srv ? 1u : 0u);
     if (!npdmIsDonorApplication(&info)) {
-        logLine("donor: installed 0x%016llx: not an Application donor "
-                "(region/layout/fsp-srv/range)",
+        logLine("donor: installed 0x%016llx: not a Switch 2 Application "
+                "donor (layout/region/fsp-srv/range)",
                 (unsigned long long)program_id);
         return false;
     }
@@ -255,18 +277,18 @@ static bool tryInstalledTitleWithAttr(Handle loader_root, u64 program_id,
                 (unsigned)rc);
         return false;
     }
-    const bool accepted = readDonorNpdm(&code, program_id, storage_id, out);
+    const bool accepted =
+        readDonorNpdm(&code, program_id, storage_id, out);
     fsFsClose(&code);
     return accepted;
 }
 
-/* SeedSwap tries attribute 1 then 0 for native 04 titles; Switch 1 titles
- * use attribute 0 only. Some installed titles open under one attribute and
- * not the other depending on how their content was installed. */
+/* SeedSwap tries attribute 1 then 0 for native 04 titles. Some installed
+ * titles open under one attribute and not the other depending on how their
+ * content was installed. */
 static bool tryInstalledTitle(Handle loader_root, u64 program_id,
                               u8 storage_id, DonorNpdm* out) {
-    const int first_attr = (program_id >> 56u) == 0x04u ? 1 : 0;
-    for (int attr = first_attr; attr >= 0; attr--) {
+    for (int attr = 1; attr >= 0; attr--) {
         if (tryInstalledTitleWithAttr(loader_root, program_id, storage_id,
                                       (u8)attr, out)) {
             return true;
@@ -286,9 +308,9 @@ bool donorFetchInstalled(DonorNpdm* out) {
         logLine("donor: ncm unavailable: 0x%x", (unsigned)rc);
         return false;
     }
-    const size_t count = collectCandidates();
+    const size_t count = collectCandidates(false);
     if (count == 0u) {
-        logLine("donor: no installed application found");
+        logLine("donor: no installed Switch 2 application found");
         ncmExit();
         return false;
     }
@@ -319,17 +341,10 @@ bool donorFetchInstalled(DonorNpdm* out) {
     }
 
     bool found = false;
-    for (unsigned pass = 0; pass < 2u && !found; pass++) {
-        for (size_t i = 0; i < count && !found; i++) {
-            const bool native_switch2 =
-                (g_candidates[i].program_id >> 56u) == 0x04u;
-            if ((pass == 0u) != native_switch2) {
-                continue;
-            }
-            if (tryInstalledTitle(loader_root, g_candidates[i].program_id,
-                                  g_candidates[i].storage_id, out)) {
-                found = true;
-            }
+    for (size_t i = 0; i < count && !found; i++) {
+        if (tryInstalledTitle(loader_root, g_candidates[i].program_id,
+                              g_candidates[i].storage_id, out)) {
+            found = true;
         }
     }
 
@@ -343,7 +358,7 @@ bool donorFetchInstalled(DonorNpdm* out) {
 
     if (!found) {
         memset(out, 0, sizeof(*out));
-        logLine("donor: no usable donor among %zu installed application(s)",
+        logLine("donor: no usable donor among %zu installed Switch 2 application(s)",
                 count);
     }
     return found;

@@ -54,6 +54,11 @@
 #define SETTINGS_HEIGHT (84 + UI_SETTING_COUNT * SETTING_PITCH + 66)
 #define BUSY_HEIGHT 150
 
+/* The plugin only searches while no application runs, this one included. */
+#define NO_DONOR_HELP \
+    "New tiles need a Switch 2 game once. Install or insert one, then close " \
+    "this app and wait on HOME."
+
 /* 0xRRGGBB */
 
 #define BACKGROUND 0x2D2D2D
@@ -564,17 +569,29 @@ static void drawVersion(const Canvas* canvas, const Ui* ui) {
     }
 }
 
+static void drawDonor(const Canvas* canvas, const Ui* ui, int left) {
+    if (ui->donor == UI_DONOR_UNKNOWN) {
+        return;
+    }
+    const bool ready = ui->donor == UI_DONOR_READY;
+    drawDisc(canvas, left + 5, HEADER_MIDDLE + 3, 5, ready ? ACCENT : DANGER);
+    drawText(canvas, ready ? "Donor ready" : "No donor", (float)left + 18,
+             HEADER_MIDDLE + 3, 17, ready ? DIM_TEXT : DANGER);
+}
+
 static void drawHeader(const Canvas* canvas, const Ui* ui) {
     const Catalog* catalog = ui->catalog;
-    const float end =
+    float end =
         drawText(canvas, "Home Tiles", MARGIN, HEADER_MIDDLE, 28, TEXT);
     if (catalog->count > 0) {
         const size_t shown = shownCount(ui);
         char count[64];
         (void)snprintf(count, sizeof(count), "%zu on HOME, %zu hidden", shown,
                        catalog->count - shown);
-        drawText(canvas, count, end + 18, HEADER_MIDDLE + 3, 17, DIM_TEXT);
+        end = drawText(canvas, count, end + 18, HEADER_MIDDLE + 3, 17,
+                       DIM_TEXT);
     }
+    drawDonor(canvas, ui, (int)end + 24);
     drawVersion(canvas, ui);
     drawBox(canvas, MARGIN, HEADER_LINE_TOP, UI_WIDTH_PX - 2 * MARGIN, 1, LINE);
 }
@@ -614,6 +631,10 @@ static void drawGrid(const Ui* ui, const Canvas* canvas) {
         drawCentered(canvas,
                      "Start the sw2-home-tiles plugin, then open this app again.",
                      UI_WIDTH_PX / 2, 380, 18, UI_WIDTH_PX, DIM_TEXT);
+        if (ui->donor == UI_DONOR_MISSING) {
+            drawCentered(canvas, NO_DONOR_HELP, UI_WIDTH_PX / 2, 430, 18,
+                         CONTENT_WIDTH, DANGER);
+        }
         return;
     }
     size_t first = 0;
@@ -663,6 +684,9 @@ static void drawDetails(const Ui* ui, const Canvas* canvas) {
     if (ui->message) {
         drawLeft(canvas, ui->message, left, second_line, 17, right - left,
                  TEXT);
+    } else if (tile && ui->donor == UI_DONOR_MISSING && !ui->moving) {
+        drawLeft(canvas, NO_DONOR_HELP, left, second_line, 17, right - left,
+                 DANGER);
     } else if (tile) {
         const char* kind = tile->is_self   ? "This app"
                            : tile->is_game ? "Game"

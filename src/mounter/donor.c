@@ -11,6 +11,9 @@
 #define SW2_APP_ID_MIN 0x0400000000010000ull
 #define SW2_APP_ID_MAX 0x04FFFFFFFFFFF000ull
 
+#define DONOR_CACHE_NPDM MOUNTER_CONFIG_PATH "/donor.npdm"
+#define DONOR_CACHE_CODE MOUNTER_CONFIG_PATH "/codeinfo.bin"
+
 static bool joinRoot(const char* root, const char* relative, char* out,
                      size_t cap) {
     const int written = snprintf(out, cap, "%s%s", root, relative);
@@ -54,6 +57,12 @@ static bool readSiblingCodeInfo(const char* npdm_path,
     return ok;
 }
 
+static bool donorClassAllows(const NpdmInfo* info, uint64_t title_id) {
+    return info->is_switch2_layout &&
+           title_id >= SW2_APP_ID_MIN && title_id <= SW2_APP_ID_MAX &&
+           (title_id & (MOUNTER_TITLE_ID_STRIDE - 1u)) == 0u;
+}
+
 static bool readCandidate(const char* path, DonorNpdm* out) {
     out->has_code_info = false;
     memset(out->code_info, 0, sizeof(out->code_info));
@@ -91,10 +100,13 @@ static bool readCandidate(const char* path, DonorNpdm* out) {
         goto cleanup;
     }
 
+    if (!readSiblingCodeInfo(path, out->code_info) ||
+        out->code_info[NCA_CODE_INFO_SIGNED_OFFSET] != 1u) {
+        goto cleanup;
+    }
     out->npdm_size = (size_t)size;
     out->info = info;
-    out->has_code_info = readSiblingCodeInfo(path, out->code_info) &&
-                         out->code_info[NCA_CODE_INFO_SIGNED_OFFSET] == 1u;
+    out->has_code_info = true;
     const int written = snprintf(out->path, sizeof(out->path), "%s", path);
     ok = written > 0 && (size_t)written < sizeof(out->path);
 
@@ -172,7 +184,7 @@ bool donorLoadCached(const char* sd_root, DonorNpdm* out) {
     }
     memset(out, 0, sizeof(*out));
     const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
-    return tryPath(root, MOUNTER_CONFIG_PATH "/donor.npdm", out);
+    return tryPath(root, DONOR_CACHE_NPDM, out);
 }
 
 bool donorScan(const char* sd_root, DonorNpdm* out) {
@@ -183,7 +195,7 @@ bool donorScan(const char* sd_root, DonorNpdm* out) {
     const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
 
     static const char* const direct_paths[] = {
-        MOUNTER_CONFIG_PATH "/donor.npdm",
+        DONOR_CACHE_NPDM,
         "/switch/sw2-nro-forwarder/main.npdm",
         "/switch/main.npdm",
         "/main.npdm",
@@ -198,39 +210,95 @@ bool donorScan(const char* sd_root, DonorNpdm* out) {
            scanHosts(root, "/seedswap/hosts", out);
 }
 
-bool donorWriteSd(const char* sd_root, const DonorNpdm* donor) {
-    if (!donor || !donor->has_code_info || donor->npdm_size == 0u ||
-        donor->npdm_size > NPDM_MAX_BYTES) {
+static bool writeLe64At(uint8_t* p, uint64_t value) {
+    if (!p) {
         return false;
     }
-    const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
-    static const char* const names[] = {
-        MOUNTER_CONFIG_PATH "/donor.npdm",
-        MOUNTER_CONFIG_PATH "/codeinfo.bin",
-    };
-    const uint8_t* const data[] = {donor->npdm, donor->code_info};
-    const size_t sizes[] = {donor->npdm_size, sizeof(donor->code_info)};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        char path[DONOR_PATH_CAP];
-        if (!joinRoot(root, names[i], path, sizeof(path))) {
-            return false;
-        }
-        FILE* file = fopen(path, "wb");
-        if (!file) {
-            return false;
-        }
-        const bool ok = fwrite(data[i], 1u, sizes[i], file) == sizes[i];
-        if (fclose(file) != 0 || !ok) {
-            return false;
-        }
+    for (unsigned i = 0; i < 8u; i++) {
+        p[i] = (uint8_t)(value >> (8u * i));
     }
     return true;
 }
 
+bool donorNormalizeHost(DonorNpdm* donor) {
+    if (!donor || !npdmIsDonorApplication(&donor->info) ||
+        donor->info.aci0_offset > donor->npdm_size ||
+        donor->npdm_size - donor->info.aci0_offset < 0x18u) {
+        return false;
+    }
+    if (!titleIdIsMounter(donor->info.host_program_id)) {
+        return true;
+    }
+    const uint64_t low = donor->info.program_id_min > SW2_APP_ID_MIN
+                             ? donor->info.program_id_min
+                             : SW2_APP_ID_MIN;
+    uint64_t candidate =
+        (low + MOUNTER_TITLE_ID_STRIDE - 1u) &
+        ~(MOUNTER_TITLE_ID_STRIDE - 1u);
+    if (candidate == donor->info.host_program_id) {
+        if (SW2_APP_ID_MAX < MOUNTER_TITLE_ID_STRIDE ||
+            candidate > SW2_APP_ID_MAX - MOUNTER_TITLE_ID_STRIDE) {
+            return false;
+        }
+        candidate += MOUNTER_TITLE_ID_STRIDE;
+    }
+    const uint64_t high = donor->info.program_id_max < SW2_APP_ID_MAX
+                              ? donor->info.program_id_max
+                              : SW2_APP_ID_MAX;
+    if (candidate > high || titleIdIsMounter(candidate)) {
+        return false;
+    }
+    uint8_t* const program_id = donor->npdm + donor->info.aci0_offset + 0x10u;
+    if (!writeLe64At(program_id, candidate)) {
+        return false;
+    }
+    donor->info.host_program_id = candidate;
+    return true;
+}
+
+static bool writeCacheFile(const char* root, const char* relative,
+                           const uint8_t* data, size_t size) {
+    char path[DONOR_PATH_CAP];
+    char temp[DONOR_PATH_CAP];
+    if (!joinRoot(root, relative, path, sizeof(path))) {
+        return false;
+    }
+    const int written = snprintf(temp, sizeof(temp), "%s.tmp", path);
+    if (written <= 0 || (size_t)written >= sizeof(temp)) {
+        return false;
+    }
+    FILE* file = fopen(temp, "wb");
+    if (!file) {
+        return false;
+    }
+    const bool ok = fwrite(data, 1u, size, file) == size;
+    if (fclose(file) != 0 || !ok) {
+        remove(temp);
+        return false;
+    }
+    if (rename(temp, path) != 0) {
+        remove(temp);
+        return false;
+    }
+    return true;
+}
+
+bool donorWriteSd(const char* sd_root, DonorNpdm* donor) {
+    if (!donor || !donor->has_code_info || donor->npdm_size == 0u ||
+        donor->npdm_size > NPDM_MAX_BYTES || !donorNormalizeHost(donor)) {
+        return false;
+    }
+    const char* root = (sd_root && sd_root[0]) ? sd_root : "sdmc:";
+    return writeCacheFile(root, DONOR_CACHE_NPDM, donor->npdm,
+                          donor->npdm_size) &&
+           writeCacheFile(root, DONOR_CACHE_CODE, donor->code_info,
+                          sizeof(donor->code_info));
+}
+
 bool donorAllowsTitleId(const DonorNpdm* donor, uint64_t title_id) {
-    return donor && npdmTitleIdInRange(&donor->info, title_id) &&
-           title_id != donor->info.host_program_id &&
-           (title_id & (MOUNTER_TITLE_ID_STRIDE - 1u)) == 0u;
+    return donor && donorClassAllows(&donor->info, title_id) &&
+           npdmTitleIdInRange(&donor->info, title_id) &&
+           title_id != donor->info.host_program_id;
 }
 
 uint64_t donorTitleBase(const DonorNpdm* donor) {

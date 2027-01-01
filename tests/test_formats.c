@@ -305,11 +305,12 @@ static void testNpdm(void) {
     assert(info.has_fsp_srv && info.has_ro_service);
     assert(npdmIsDonorApplication(&info));
 
-    /* Switch 1 NPDMs parse for diagnostics but cannot donate a Switch 2 NCA. */
+    /* A Switch 1 NPDM parses but cannot serve as a Switch 2 donor. */
     uint8_t npdm_s1[0x600];
     size_t s1_size = buildSyntheticNpdmLayout(
-        npdm_s1, sizeof(npdm_s1), 0x200u, 0x240u, 0x300u, host, low, high,
-        0u, true, NULL);
+        npdm_s1, sizeof(npdm_s1), 0x200u, 0x240u, 0x300u,
+        0x0100E00000100000ull, 0x0100000000010000ull,
+        0x01FFFFFFFFFFF000ull, 0u, true, NULL);
     NpdmInfo s1_info;
     assert(npdmInspect(npdm_s1, s1_size, &s1_info));
     assert(!s1_info.is_switch2_layout);
@@ -895,6 +896,77 @@ static void testDonorScan(const char* dir) {
     assert(writeFileAt(path, narrow, narrow_size));
     assert(donorScan(dir, &found));
     assert(donorTitleBase(&found) == narrow_low);
+
+    /* A Switch 1 donor file is ignored by both the cache and the scan. */
+    uint8_t s1_donor[0x600];
+    const size_t s1_size = buildSyntheticNpdmLayout(
+        s1_donor, sizeof(s1_donor), 0x200u, 0x240u, 0x300u,
+        0x0100E00000100000ull, 0x0100000000010000ull,
+        0x01FFFFFFFFFFF000ull, 0u, true, "ldr:ro");
+    assert(writeFileAt(path, s1_donor, s1_size));
+    assert(!donorLoadCached(dir, &found));
+    /* The SeedSwap host still holds a valid Switch 2 donor, so the scan
+     * finds it rather than the Switch 1 file. */
+    assert(donorScan(dir, &found));
+    assert(found.info.is_switch2_layout);
+    snprintf(invalid_path, sizeof(invalid_path),
+             "%s/switch/seedswap/hosts/0400000000001234/main.npdm", dir);
+    assert(remove(invalid_path) == 0);
+    assert(!donorScan(dir, &found));
+
+    /* donorWriteSd writes donor.npdm and codeinfo.bin and reloads them. */
+    DonorNpdm cache_s2;
+    memset(&cache_s2, 0, sizeof(cache_s2));
+    memcpy(cache_s2.npdm, donor, donor_size);
+    cache_s2.npdm_size = donor_size;
+    assert(npdmInspect(cache_s2.npdm, cache_s2.npdm_size, &cache_s2.info));
+    memcpy(cache_s2.code_info, code_info, sizeof(code_info));
+    cache_s2.has_code_info = true;
+    assert(donorWriteSd(dir, &cache_s2));
+    DonorNpdm loaded_s2;
+    assert(donorLoadCached(dir, &loaded_s2));
+    assert(loaded_s2.info.is_switch2_layout);
+    assert(loaded_s2.npdm_size == donor_size);
+    assert(memcmp(loaded_s2.npdm, donor, donor_size) == 0);
+    assert(memcmp(loaded_s2.code_info, code_info, sizeof(code_info)) == 0);
+    snprintf(path, sizeof(path), "%s/donor.npdm", sub);
+    assert(strcmp(loaded_s2.path, path) == 0);
+    /* A donor NPDM without signed code info is not usable from the cache. */
+    snprintf(invalid_path, sizeof(invalid_path),
+             "%s/switch/sw2-home-tiles/config/codeinfo.bin", dir);
+    assert(remove(invalid_path) == 0);
+    assert(!donorLoadCached(dir, &found));
+
+    /* A donor recovered from an existing Home Tiles tile carries the tile's
+     * id as its ACI0 host id. It must be moved out of the mounter bank so
+     * the cached donor keeps the normal 0x0400f000... base. */
+    uint8_t tile_npdm[0x600];
+    const size_t tile_size = buildSyntheticNpdm(
+        tile_npdm, sizeof(tile_npdm), MOUNTER_TITLE_ID_BASE,
+        0x0400000000010000ull, 0x04FFFFFFFFFFF000ull, 0u, true, "ldr:ro");
+    DonorNpdm from_tile;
+    memset(&from_tile, 0, sizeof(from_tile));
+    memcpy(from_tile.npdm, tile_npdm, tile_size);
+    from_tile.npdm_size = tile_size;
+    assert(npdmInspect(from_tile.npdm, from_tile.npdm_size,
+                       &from_tile.info));
+    assert(!donorAllowsTitleId(&from_tile, MOUNTER_TITLE_ID_BASE));
+    memcpy(from_tile.code_info, code_info, sizeof(code_info));
+    from_tile.has_code_info = true;
+    assert(donorNormalizeHost(&from_tile));
+    assert(from_tile.info.host_program_id != MOUNTER_TITLE_ID_BASE);
+    assert(!titleIdIsMounter(from_tile.info.host_program_id));
+    assert(donorTitleBase(&from_tile) == MOUNTER_TITLE_ID_BASE);
+    assert(donorAllowsTitleId(&from_tile, MOUNTER_TITLE_ID_BASE));
+    assert(donorAllowsTitleId(&from_tile, TITLE_ID_FROM_INDEX(1u)));
+    assert(donorWriteSd(dir, &from_tile));
+    DonorNpdm recovered;
+    assert(donorLoadCached(dir, &recovered));
+    assert(recovered.info.is_switch2_layout);
+    assert(recovered.info.host_program_id != MOUNTER_TITLE_ID_BASE);
+    assert(donorTitleBase(&recovered) == MOUNTER_TITLE_ID_BASE);
+    assert(donorAllowsTitleId(&recovered, MOUNTER_TITLE_ID_BASE));
+    assert(memcmp(recovered.code_info, code_info, sizeof(code_info)) == 0);
 
     /* Empty root finds nothing. */
     char empty[512];

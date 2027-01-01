@@ -84,11 +84,18 @@ static void markMenuDirty(uint64_t title_id) {
     }
 }
 
-static bool configureDonor(const DonorNpdm* donor) {
+static bool configureDonor(DonorNpdm* donor) {
     if (!donor || !donor->has_code_info ||
         !npdmIsDonorApplication(&donor->info)) {
         logLine("install: donor %s is not a usable Application NPDM",
                 donor && donor->path[0] ? donor->path : "(none)");
+        return false;
+    }
+    if (!donorNormalizeHost(donor)) {
+        logLine("install: donor %s host id 0x%016llx cannot leave the "
+                "mounter range",
+                donor->path[0] ? donor->path : "(none)",
+                (unsigned long long)donor->info.host_program_id);
         return false;
     }
     const uint64_t base = donorTitleBase(donor);
@@ -106,6 +113,20 @@ static bool configureDonor(const DonorNpdm* donor) {
     return true;
 }
 
+/* Once saved, the donor outlives the game or file it came from. */
+static void saveDonor(const char* sd_root) {
+    if (!donorWriteSd(sd_root, &g_donor)) {
+        logLine("install: could not save donor.npdm to SD");
+        return;
+    }
+#if defined(__SWITCH__)
+    const Result commit = fsdevCommitDevice("sdmc");
+    if (R_FAILED(commit)) {
+        logLine("install: donor SD commit failed: 0x%x", (unsigned)commit);
+    }
+#endif
+}
+
 bool installStart(const char* sd_root) {
     memset(&g_donor, 0, sizeof(g_donor));
     memset(g_entries, 0, sizeof(g_entries));
@@ -117,16 +138,26 @@ bool installStart(const char* sd_root) {
         logLine("install: no SD root");
         return false;
     }
-    if (!donorLoadCached(sd_root, &g_donor) &&
-        !donorScan(sd_root, &g_donor)) {
-        logLine("install: no usable donor on SD");
+    const bool cached = donorLoadCached(sd_root, &g_donor);
+    if (!cached && !donorScan(sd_root, &g_donor)) {
+        /* The installed-title search runs after the FS patches are ready, so
+         * it can recover a donor from an existing Switch 2 title or tile. */
+        logLine("install: no cached Switch 2 donor; waiting for the "
+                "installed-title search");
         return false;
     }
     if (!configureDonor(&g_donor)) {
         memset(&g_donor, 0, sizeof(g_donor));
         return false;
     }
+    if (!cached) {
+        saveDonor(sd_root);
+    }
     return true;
+}
+
+bool installDonorOnSd(const char* sd_root) {
+    return g_available || donorScan(sd_root, &g_donor);
 }
 
 bool installAcquire(const char* sd_root) {
@@ -139,25 +170,15 @@ bool installAcquire(const char* sd_root) {
     }
     if (!donorFetchInstalled(&g_donor)) {
         memset(&g_donor, 0, sizeof(g_donor));
+        logLine("install: no installed Switch 2 donor and no usable donor "
+                "on SD");
         return false;
     }
     if (!configureDonor(&g_donor)) {
         memset(&g_donor, 0, sizeof(g_donor));
         return false;
     }
-    if (strncmp(g_donor.path, "installed:", 10u) == 0) {
-        if (!donorWriteSd(sd_root, &g_donor)) {
-            logLine("install: could not save fetched donor.npdm to SD");
-        } else {
-#if defined(__SWITCH__)
-            const Result commit = fsdevCommitDevice("sdmc");
-            if (R_FAILED(commit)) {
-                logLine("install: donor SD commit failed: 0x%x",
-                        (unsigned)commit);
-            }
-#endif
-        }
-    }
+    saveDonor(sd_root);
     g_started = true;
     return true;
 }

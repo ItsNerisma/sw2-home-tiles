@@ -1,3 +1,4 @@
+#include "donor_fetch.h"
 #include "fs_patch.h"
 #include "heap.h"
 #include "home.h"
@@ -39,9 +40,112 @@ static void removeTiles(void) {
 }
 
 #define DONOR_FETCH_TIMEOUT_MS 15000ull
+#define DONOR_POLL_MS 5000ull
+/* After a failure that the next poll would only repeat. */
+#define DONOR_RETRY_MS 60000ull
 
 static uint64_t nowMs(void) {
     return armTicksToNs(armGetSystemTick()) / 1000000ull;
+}
+
+typedef enum {
+    DONOR_READY,
+    DONOR_WAITING,   /* None yet. Looks for a new file, game or card. */
+    DONOR_SEARCHING, /* Waits for the FS patches to read installed titles. */
+    DONOR_GIVEN_UP,  /* This firmware cannot be patched. */
+} DonorState;
+
+typedef struct {
+    DonorState donor;
+    uint64_t donor_next_ms;
+    uint64_t donor_deadline_ms;
+    uint64_t donor_tried; /* Fingerprint of the last titles searched. */
+    bool catalog_started;
+    bool nso;
+    bool fs_ready;
+    uint64_t next_poll_ms;
+} PluginState;
+
+static PluginState g_state = {.donor = DONOR_WAITING};
+
+/* The title ids depend on the donor: once one is found, a catalog that runs
+ * without it must be stopped and started again. */
+static void startCatalog(void) {
+    const bool scanning = homeStart();
+    g_state.nso = scanning && installAvailable();
+    g_state.catalog_started = true;
+    g_state.next_poll_ms = 0;
+    logLine("plugin: catalog ready, scan=%d nso=%d", scanning, g_state.nso);
+}
+
+static void stopSearch(DonorState next, uint64_t delay_ms) {
+    fsPatchStop(true);
+    g_state.fs_ready = false;
+    g_state.donor = next;
+    g_state.donor_next_ms = nowMs() + delay_ms;
+}
+
+static void searchInstalled(void) {
+    const bool failed = fsPatchFailed();
+    if (!g_state.fs_ready && !failed &&
+        nowMs() < g_state.donor_deadline_ms) {
+        return;
+    }
+    if (!g_state.fs_ready) {
+        logLine("plugin: donor search skipped (%s)",
+                failed ? "FS patches failed" : "timeout");
+        g_state.donor_tried = 0;
+        stopSearch(failed ? DONOR_GIVEN_UP : DONOR_WAITING, DONOR_RETRY_MS);
+    } else {
+        logLine("plugin: searching installed applications for a donor");
+        homeStop(0);
+        g_state.catalog_started = false;
+        const bool found = installAcquire(MOUNTER_SD_PREFIX);
+        logLine("plugin: donor %s", found ? "acquired" : "unavailable");
+        if (found) {
+            g_state.donor = DONOR_READY;
+        } else {
+            stopSearch(DONOR_WAITING, DONOR_POLL_MS);
+        }
+    }
+    if (!g_state.catalog_started) {
+        startCatalog();
+    }
+}
+
+static void lookForDonor(void) {
+    if (nowMs() < g_state.donor_next_ms) {
+        return;
+    }
+    g_state.donor_next_ms = nowMs() + DONOR_POLL_MS;
+    /* The search asks ES for licenses, which a running game also uses. */
+    if (!applicationIsRunning()) {
+        if (installDonorOnSd(MOUNTER_SD_PREFIX)) {
+            homeStop(0);
+            startCatalog();
+            if (installAvailable()) {
+                logLine("plugin: donor found on the SD card");
+                g_state.donor = DONOR_READY;
+                fsPatchStart();
+            } else {
+                g_state.donor_next_ms = nowMs() + DONOR_RETRY_MS;
+            }
+            return;
+        }
+        const uint64_t titles = donorInstalledFingerprint();
+        if (titles != 0 && titles != g_state.donor_tried) {
+            g_state.donor_tried = titles;
+            g_state.donor_deadline_ms = nowMs() + DONOR_FETCH_TIMEOUT_MS;
+            g_state.donor = DONOR_SEARCHING;
+            fsPatchStart();
+            return;
+        }
+    }
+    if (!g_state.catalog_started) {
+        logLine("plugin: no donor yet, looking for one every %u s",
+                (unsigned)(DONOR_POLL_MS / 1000u));
+        startCatalog();
+    }
 }
 
 static Result runService(Handle ready, Handle control) {
@@ -57,87 +161,30 @@ static Result runService(Handle ready, Handle control) {
     }
     if (R_SUCCEEDED(rc)) {
         const bool power = powerInitialize();
-        bool scanning = false;
-        bool nso = false;
-        bool catalog_started = false;
-        bool donor_pending = false;
-        bool fs_started = false;
-        bool fs_ready = false;
-        uint64_t donor_deadline_ms = 0;
-
-        if (homePrepareDirectories()) {
-            if (installStart(MOUNTER_SD_PREFIX)) {
-                scanning = homeStart();
-                nso = scanning && installAvailable();
-                catalog_started = true;
-            } else {
-                /* Without a cached donor, start the catalog only after the
-                 * FS patches are ready and the installed-title search ran,
-                 * so every tile uses the donor's title-id range. */
-                donor_pending = true;
-            }
-        }
-        if (catalog_started && nso) {
+        const bool directories = homePrepareDirectories();
+        if (directories && installStart(MOUNTER_SD_PREFIX)) {
+            g_state.donor = DONOR_READY;
+            startCatalog();
             fsPatchStart();
-            fs_started = true;
-        } else if (donor_pending) {
-            fsPatchStart();
-            fs_started = true;
-            donor_deadline_ms = nowMs() + DONOR_FETCH_TIMEOUT_MS;
         }
-        logLine("plugin: ready, PSC=%d scan=%d nso=%d pending=%d "
-                "heap=%uKiB",
-                power, scanning, nso, donor_pending,
+        logLine("plugin: ready, PSC=%d sd=%d donor=%d heap=%uKiB", power,
+                directories, g_state.donor == DONOR_READY,
                 (unsigned)(pluginHeapBytes() / 1024u));
-        uint64_t next_poll_ms = 0;
         while (!g_shutdown) {
-            if (fs_started && !fs_ready && !fsPatchFailed() && fsPatchPoll()) {
-                fs_ready = true;
-                if (catalog_started) {
-                    /* Run the catalog immediately so NSO titles can be
-                     * mounted without waiting for the five-second poll. */
-                    next_poll_ms = 0;
-                }
+            if (!g_state.fs_ready && !fsPatchFailed() && fsPatchPoll()) {
+                g_state.fs_ready = true;
+                g_state.next_poll_ms = 0; // Tiles can be installed now.
             }
-            if (donor_pending) {
-                const bool timed_out = nowMs() >= donor_deadline_ms;
-                const bool fs_failed = fsPatchFailed();
-                if (fs_ready || timed_out || fs_failed) {
-                    donor_pending = false;
-                    if (fs_ready) {
-                        logLine("plugin: searching installed applications "
-                                "for a donor");
-                        const bool fetched =
-                            installAcquire(MOUNTER_SD_PREFIX);
-                        logLine("plugin: donor %s",
-                                fetched ? "acquired" : "unavailable");
-                        if (!fetched) {
-                            fsPatchStop(true);
-                            fs_started = false;
-                            fs_ready = false;
-                        }
-                    } else {
-                        logLine("plugin: donor search skipped (%s)",
-                                fs_failed ? "FS patches failed" : "timeout");
-                        fsPatchStop(true);
-                        fs_started = false;
-                        fs_ready = false;
-                    }
-                    scanning = homeStart();
-                    nso = scanning && installAvailable();
-                    catalog_started = true;
-                    logLine("plugin: catalog ready, scan=%d nso=%d", scanning,
-                            nso);
-                    next_poll_ms = 0;
-                }
+            if (directories && g_state.donor == DONOR_WAITING) {
+                lookForDonor();
+            } else if (g_state.donor == DONOR_SEARCHING) {
+                searchInstalled();
             }
-            const uint64_t now_ms = nowMs();
-            if (catalog_started && now_ms >= next_poll_ms) {
-                const uint64_t running_id = runningApplicationId();
-                g_running_id = running_id;
-                const uint32_t delay_ms = homePoll(running_id,
-                                                   nso && fs_ready);
-                next_poll_ms = nowMs() + delay_ms;
+            if (g_state.catalog_started && nowMs() >= g_state.next_poll_ms) {
+                g_running_id = runningApplicationId();
+                const uint32_t delay_ms = homePoll(
+                    g_running_id, g_state.nso && g_state.fs_ready);
+                g_state.next_poll_ms = nowMs() + delay_ms;
             }
             rc = waitSingleHandle(exit_event, 200000000ull);
             if (rc != KERNELRESULT(TimedOut)) {

@@ -10,6 +10,7 @@
 #include "manager/icons.h"
 #include "manager/plugin_restart.h"
 #include "manager/ui.h"
+#include "mounter/donor.h"
 #include "manager/update.h"
 #include "manager/updater.h"
 #include "notify.h"
@@ -34,6 +35,20 @@ typedef struct {
 } App;
 
 static Catalog g_catalog;
+
+#define DONOR_CHECK_FRAMES (5u * 1000000000ull / FRAME_NS)
+
+/* Looks for the donor files as the plugin does. Returns true when the screen
+ * must change. */
+static bool checkDonor(App* app) {
+    static DonorNpdm donor;
+    const UiDonor state = donorScan(MOUNTER_SD_PREFIX, &donor)
+                              ? UI_DONOR_READY
+                              : UI_DONOR_MISSING;
+    const bool changed = app->ui.donor != state;
+    app->ui.donor = state;
+    return changed;
+}
 
 /* Reuses the card on screen, so that several changes in a row do not pile up.
  * Without notifications, the message goes to the bottom of the screen. */
@@ -357,7 +372,11 @@ static void handleGrid(App* app, Framebuffer* framebuffer, u64 pressed, int dx,
 static void run(App* app, Framebuffer* framebuffer) {
     /* Only draw after an input: the last image stays on the screen. */
     bool changed = true;
+    u64 frames = 0;
     while (!app->relaunch && appletMainLoop()) {
+        if (frames++ % DONOR_CHECK_FRAMES == 0) {
+            changed = checkDonor(app) || changed;
+        }
         changed = pollUpdate(app) || changed;
         if (changed && !draw(app, framebuffer)) {
             return;

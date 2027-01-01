@@ -12,7 +12,8 @@ MANAGER_UI_SRC := src/manager/ui.c src/manager/icons.c src/mounter/nro.c \
 MANAGER_UPDATE_SRC := src/manager/http.c src/manager/release.c \
     src/manager/update.c src/shared/sha256.c
 MANAGER_SRC := src/manager/main.c src/manager/https.c src/manager/updater.c \
-    src/manager/plugin_restart.c src/manager/games.c $(MANAGER_UI_SRC) $(MANAGER_UPDATE_SRC)
+    src/manager/plugin_restart.c src/manager/games.c \
+    src/mounter/donor.c src/mounter/npdm.c $(MANAGER_UI_SRC) $(MANAGER_UPDATE_SRC)
 MANAGER_HEADERS := $(wildcard src/manager/*.h src/mounter/*.h src/shared/*.h) \
     manager.mk Makefile
 # -isystem: the warnings of the stb headers are not ours to fix.
