@@ -19,6 +19,8 @@ bool fsPatchPoll(void);
  * sites); further fsPatchPoll calls keep returning false. */
 bool fsPatchFailed(void);
 
-/* Closes the RO/HEN sessions. Retained FS patches stay active until FS
- * exits. */
-void fsPatchStop(void);
+/* Restores the entry branches and cave blocks installed by this session
+ * when remove_patches is true and the RO session is still open, then closes
+ * the RO/HEN sessions. With remove_patches false, or after a failed restore,
+ * retained patches stay active until FS exits. */
+void fsPatchStop(bool remove_patches);

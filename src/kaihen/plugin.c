@@ -5,6 +5,7 @@
 #include "mounter/power.h"
 #include "running.h"
 #include "shared/title_files.h"
+#include "shared/title_id.h"
 #include "sw2log.h"
 
 #include <kaihen/plugin.h>
@@ -111,14 +112,14 @@ static Result runService(Handle ready, Handle control) {
                         logLine("plugin: donor %s",
                                 fetched ? "acquired" : "unavailable");
                         if (!fetched) {
-                            fsPatchStop();
+                            fsPatchStop(true);
                             fs_started = false;
                             fs_ready = false;
                         }
                     } else {
                         logLine("plugin: donor search skipped (%s)",
                                 fs_failed ? "FS patches failed" : "timeout");
-                        fsPatchStop();
+                        fsPatchStop(true);
                         fs_started = false;
                         fs_ready = false;
                     }
@@ -147,10 +148,16 @@ static Result runService(Handle ready, Handle control) {
                 powerPoll(removeTiles);
             }
         }
-        fsPatchStop();
-        if (!g_shutdown) {
+        const bool normal_stop = !g_shutdown;
+        bool tile_running = false;
+        if (normal_stop) {
+            tile_running = titleIdIsMounter(runningApplicationId());
             removeTiles();
         }
+        if (tile_running) {
+            logLine("fs: keeping patches while a mounter title is running");
+        }
+        fsPatchStop(normal_stop && !tile_running);
         powerExit();
     }
     const Result stop = pluginServiceStop(&service);

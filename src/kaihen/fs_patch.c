@@ -74,6 +74,10 @@
 #define FS_PATCH_MAX_APPLIED 64u
 
 typedef struct {
+    OuncehenCodePatch patch;
+} AppliedPatch;
+
+typedef struct {
     Service ro;
     Service dmnt;
     bool ro_open;
@@ -88,11 +92,9 @@ typedef struct {
     uint64_t next_attempt_ms;
     uint64_t text_base;
     uint64_t text_size;
+    AppliedPatch applied_patches[FS_PATCH_MAX_APPLIED];
+    size_t applied_count;
 } FsPatchState;
-
-typedef struct {
-    OuncehenCodePatch patch;
-} AppliedPatch;
 
 typedef enum {
     APPLY_OK = 0,
@@ -640,7 +642,8 @@ static ApplyOutcome applyAll(void) {
 
     const bool all_stock = hdr1_stock && hdr2_stock && hc_stock &&
                            verify_stock && reader_stock && codeinfo_stock &&
-                           gate_stock && ext_stock && bypass_stock && keep_stock;
+                           gate_stock && ext_stock && bypass_stock &&
+                           keep_stock;
     if (all_stock) {
         static const u64 zero16[4] = {0, 0, 0, 0};
         u64 codeinfo_caves[FS_PATCH_CODE_CAVES] = {0};
@@ -785,6 +788,9 @@ static ApplyOutcome applyAll(void) {
         }
         g_state.text_base = base;
         g_state.text_size = size;
+        memcpy(g_state.applied_patches, applied,
+               applied_count * sizeof(applied[0]));
+        g_state.applied_count = applied_count;
         logLine("fs: patches applied (codeinfo=0x%llx reader=0x%llx "
                 "hdrcrypto=0x%llx hdr1=0x%llx hdr2=0x%llx)",
                 (unsigned long long)codeinfo_caves[0],
@@ -972,19 +978,77 @@ bool fsPatchPoll(void) {
     logLine("fs: ready (text=0x%llx size=0x%llx)",
             (unsigned long long)g_state.text_base,
             (unsigned long long)g_state.text_size);
-    /* Retained patches live in RO until FS exits; the plugin no longer
-     * needs its RO/HEN sessions or its copy of the FS handle. */
-    closeServices();
+    /* Keep the RO session open: only the session that installed a retained
+     * patch can restore it, so fsPatchStop needs this session to unpatch. */
     return true;
 }
 
-void fsPatchStop(void) {
+static bool removeAppliedPatches(void) {
+    if (g_state.applied_count == 0u) {
+        return true;
+    }
+    if (!g_state.dmnt_open) {
+        logLine("fs: cannot remove patches: RO session is closed");
+        return false;
+    }
+    bool ok = true;
+    /* Restore entry branches first so no new FS call enters a cave while its
+     * instructions are being restored. */
+    for (size_t i = g_state.applied_count; i > 0u; i--) {
+        OuncehenCodePatch* patch = &g_state.applied_patches[i - 1u].patch;
+        if (!patch->active || patch->range.size != 4u) {
+            continue;
+        }
+        const Result rc = ouncehenRemoveFsCodePatch(&g_state.dmnt, patch);
+        if (R_FAILED(rc)) {
+            logLine("fs: restoring site at 0x%llx failed: 0x%x",
+                    (unsigned long long)patch->range.address,
+                    (unsigned)rc);
+            ok = false;
+        }
+    }
+    if (!ok) {
+        logLine("fs: entry patches remain active; reboot required");
+        return false;
+    }
+    /* FS has no quiescence call here; give a thread that entered a cave
+     * before its branch was restored time to branch back to stock code. */
+#if defined(__SWITCH__)
+    svcSleepThread(100000000ull);
+#endif
+    for (size_t i = g_state.applied_count; i > 0u; i--) {
+        OuncehenCodePatch* patch = &g_state.applied_patches[i - 1u].patch;
+        if (!patch->active || patch->range.size != 16u) {
+            continue;
+        }
+        const Result rc = ouncehenRemoveFsCodePatch(&g_state.dmnt, patch);
+        if (R_FAILED(rc)) {
+            logLine("fs: restoring cave at 0x%llx failed: 0x%x",
+                    (unsigned long long)patch->range.address,
+                    (unsigned)rc);
+            ok = false;
+        }
+    }
+    if (ok) {
+        g_state.applied_count = 0u;
+        logLine("fs: patches removed");
+    } else {
+        logLine("fs: some cave patches remain; reboot required");
+    }
+    return ok;
+}
+
+void fsPatchStop(bool remove_patches) {
     if (!g_state.started) {
         return;
+    }
+    if (remove_patches && g_state.applied_count > 0u) {
+        (void)removeAppliedPatches();
     }
     closeServices();
     g_state.started = false;
     g_state.ready = false;
+    g_state.applied = false;
 }
 
 bool fsPatchFailed(void) {
