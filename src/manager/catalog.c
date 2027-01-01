@@ -339,12 +339,13 @@ static int compareNames(const void* left, const void* right) {
 }
 
 static void addTile(Catalog* catalog, const TitleIdRecord* record,
-                    bool is_self) {
+                    bool is_self, bool on_home) {
     Tile* tile = &catalog->tiles[catalog->count++];
     tile->title_id = record->title_id;
     tile->hidden = false;
     tile->is_self = is_self;
     tile->is_game = false;
+    tile->on_home = on_home;
     memcpy(tile->path, record->path, sizeof(tile->path));
     memcpy(tile->name, record->name, sizeof(tile->name));
     if (tile->name[0] == '\0') {
@@ -358,6 +359,7 @@ static void addGame(Catalog* catalog, uint64_t title_id) {
         memset(tile, 0, sizeof(*tile));
         tile->title_id = title_id;
         tile->is_game = true;
+        tile->on_home = true;
     }
 }
 
@@ -472,13 +474,17 @@ bool catalogLoad(Catalog* catalog, const char* own_path,
             titleIdRecordParseLine(line, length, &record) != TITLE_ID_LINE_OK) {
             continue;
         }
+        bool on_home = !home;
         for (size_t i = 0; home && i < home->count; i++) {
-            homebrew[i] |= home->ids[i] == record.title_id;
+            if (home->ids[i] == record.title_id) {
+                homebrew[i] = true;
+                on_home = true;
+            }
         }
         if (canBeTile(record.path)) {
             const bool is_self =
                 own_sd_path && titlePathEquals(record.path, own_sd_path);
-            addTile(catalog, &record, is_self);
+            addTile(catalog, &record, is_self, on_home);
         }
     }
     (void)fclose(file);

@@ -56,8 +56,8 @@
 
 /* The plugin only searches while no application runs, this one included. */
 #define NO_DONOR_HELP \
-    "New tiles need a Switch 2 game once. Install or insert one, then close " \
-    "this app and wait on HOME."
+    "New tiles need a native Switch 2 game once (Switch 2 Editions may not " \
+    "work). Add one, close this app and wait on HOME."
 
 /* 0xRRGGBB */
 
@@ -85,6 +85,15 @@ static size_t shownCount(const Ui* ui) {
         shown += !ui->catalog->tiles[i].hidden;
     }
     return shown;
+}
+
+static size_t notCreatedCount(const Ui* ui) {
+    size_t missing = 0;
+    for (size_t i = 0; i < itemCount(ui); i++) {
+        const Tile* tile = &ui->catalog->tiles[i];
+        missing += !tile->hidden && !tile->on_home;
+    }
+    return missing;
 }
 
 /* Converts a grid slot, which must hold a tile, to a slot of catalog->order. */
@@ -585,9 +594,19 @@ static void drawHeader(const Canvas* canvas, const Ui* ui) {
         drawText(canvas, "Home Tiles", MARGIN, HEADER_MIDDLE, 28, TEXT);
     if (catalog->count > 0) {
         const size_t shown = shownCount(ui);
-        char count[64];
-        (void)snprintf(count, sizeof(count), "%zu on HOME, %zu hidden", shown,
-                       catalog->count - shown);
+        const size_t hidden = catalog->count - shown;
+        /* With a donor, the plugin is about to create the missing tiles. */
+        const size_t missing =
+            ui->donor == UI_DONOR_MISSING ? notCreatedCount(ui) : 0;
+        char count[96];
+        if (missing > 0) {
+            (void)snprintf(count, sizeof(count),
+                           "%zu on HOME, %zu not created, %zu hidden",
+                           shown - missing, missing, hidden);
+        } else {
+            (void)snprintf(count, sizeof(count), "%zu on HOME, %zu hidden",
+                           shown, hidden);
+        }
         end = drawText(canvas, count, end + 18, HEADER_MIDDLE + 3, 17,
                        DIM_TEXT);
     }

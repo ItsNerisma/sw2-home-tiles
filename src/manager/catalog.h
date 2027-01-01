@@ -22,6 +22,7 @@ typedef struct {
     bool hidden;
     bool is_self; /* The companion's own HOME tile. */
     bool is_game; /* Any title that the plugin did not install. */
+    bool on_home; /* When the catalog was loaded. True if not known. */
 } Tile;
 
 /* Every title on HOME, first to last. */

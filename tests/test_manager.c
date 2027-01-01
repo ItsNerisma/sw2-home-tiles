@@ -250,6 +250,10 @@ static void testGames(void) {
     assert(catalogLoad(&g_catalog, NULL, &home));
     const uint64_t like_home[] = {own, kart, zed, civ, a, b, noname};
     expectSlots(like_home, 7);
+    for (size_t slot = 0; slot < 7; slot++) {
+        /* b and noname are in ids.txt but have no tile on HOME yet. */
+        assert(g_catalog.tiles[g_catalog.order[slot]].on_home == (slot < 5));
+    }
 
     const size_t game = g_catalog.order[1];
     assert(g_catalog.tiles[game].is_game);
@@ -286,6 +290,9 @@ static void testGames(void) {
     /* The list of games cannot be read: saving must not lose their places. */
     assert(catalogLoad(&g_catalog, NULL, NULL));
     assert(g_catalog.count == 5 && g_catalog.unmatched_count == 3);
+    for (size_t i = 0; i < g_catalog.count; i++) {
+        assert(g_catalog.tiles[i].on_home);
+    }
     assert(catalogSaveOrder(&g_catalog));
     assert(catalogLoad(&g_catalog, NULL, &home));
     expectSlots(restored, 8);
