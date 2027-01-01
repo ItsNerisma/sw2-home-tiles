@@ -44,6 +44,20 @@ static inline bool titleIdIsMounter(uint64_t title_id) {
     return titleIdIndexFor(MOUNTER_TITLE_ID_BASE, title_id) >= 0;
 }
 
+/* A Switch 2 Edition published under a Switch 1 application id keeps that
+ * application id in its meta database. The Switch 2 program uses the same
+ * id with the 04 prefix and the Program content's id_offset in its low
+ * nibble, for offsets 1 through 0x0f. */
+static inline uint64_t titleIdEditionProgram(uint64_t application_id,
+                                             uint8_t id_offset) {
+    if ((application_id >> 56u) != 0x01u || id_offset == 0u ||
+        id_offset > 0x0fu) {
+        return 0u;
+    }
+    return (application_id & 0x00FFFFFFFFFFF000ull) |
+           0x0400000000000000ull | id_offset;
+}
+
 static inline void titleIdFormat(uint64_t title_id, char out[17]) {
     static const char digits[] = "0123456789abcdef";
     for (unsigned i = 0; i < 16u; i++) {

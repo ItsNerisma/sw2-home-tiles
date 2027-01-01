@@ -4,6 +4,7 @@
 #include "mounter/npdm.h"
 #include "mounter/tickets.h"
 #include "shared/nca_mark.h"
+#include "shared/title_id.h"
 #include "sw2log.h"
 
 #include <kaihen.h>
@@ -15,6 +16,8 @@
 
 #define DONOR_MAX_CANDIDATES 128u
 #define DONOR_LISTING_MAX 128u
+#define DONOR_CONTENT_INFO_MAX 32u
+#define DONOR_CONTENT_INFO_LIMIT 256u
 
 typedef struct {
     u64 program_id;
@@ -36,6 +39,7 @@ _Static_assert(sizeof(CodeOpenRequest) == 16u,
 static NcmApplicationContentMetaKey g_listed[DONOR_LISTING_MAX];
 static DonorCandidate g_candidates[DONOR_MAX_CANDIDATES];
 static u64 g_candidate_ids[DONOR_MAX_CANDIDATES];
+static NcmContentInfo g_contents[DONOR_CONTENT_INFO_MAX];
 static _Alignas(16) u8 g_code_info[NCA_CODE_INFO_BYTES];
 
 static bool candidateSeen(const DonorCandidate* candidates, size_t count,
@@ -53,9 +57,77 @@ static bool hasSwitch2Id(u64 program_id) {
     return (program_id >> 56u) == 0x04u;
 }
 
+static bool hasSwitch1Id(u64 program_id) {
+    return (program_id >> 56u) == 0x01u;
+}
+
+static void addCandidate(u64 program_id, u8 storage_id, size_t* count) {
+    if (*count >= DONOR_MAX_CANDIDATES ||
+        candidateSeen(g_candidates, *count, program_id, storage_id)) {
+        return;
+    }
+    g_candidates[*count].program_id = program_id;
+    g_candidates[*count].storage_id = storage_id;
+    (*count)++;
+}
+
+/* A Switch 2 Edition keeps its Switch 1 application id in NCM. Its Switch 2
+ * program is a Program content with a non-zero attribute whose id_offset
+ * gives the 04... program id. */
+static void collectEditionPrograms(NcmContentMetaDatabase* db,
+                                   const NcmContentMetaKey* key,
+                                   u64 application_id, u8 storage_id,
+                                   bool quiet, size_t* count) {
+    for (s32 start = 0; start < (s32)DONOR_CONTENT_INFO_LIMIT;
+         start += (s32)DONOR_CONTENT_INFO_MAX) {
+        s32 written = 0;
+        const Result rc = ncmContentMetaDatabaseListContentInfo(
+            db, &written, g_contents, (s32)DONOR_CONTENT_INFO_MAX, key,
+            start);
+        if (R_FAILED(rc)) {
+            if (!quiet) {
+                logLine("donor: content list of 0x%016llx failed (0x%x)",
+                        (unsigned long long)application_id, (unsigned)rc);
+            }
+            return;
+        }
+        if (written < 0) {
+            written = 0;
+        }
+        if (written > (s32)DONOR_CONTENT_INFO_MAX) {
+            written = (s32)DONOR_CONTENT_INFO_MAX;
+        }
+        for (s32 i = 0; i < written; i++) {
+            const NcmContentInfo* info = &g_contents[i];
+            if (info->content_type != NcmContentType_Program ||
+                (info->attr & 0x0fu) == 0u) {
+                continue;
+            }
+            const u64 program_id =
+                titleIdEditionProgram(application_id, info->id_offset);
+            if (program_id == 0u ||
+                candidateSeen(g_candidates, *count, program_id, storage_id)) {
+                continue;
+            }
+            if (!quiet) {
+                logLine("donor: 0x%016llx (storage %u) holds Switch 2 "
+                        "Edition program 0x%016llx",
+                        (unsigned long long)application_id,
+                        (unsigned)storage_id,
+                        (unsigned long long)program_id);
+            }
+            addCandidate(program_id, storage_id, count);
+        }
+        if (written < (s32)DONOR_CONTENT_INFO_MAX) {
+            return;
+        }
+    }
+}
+
 /* Lists the applications of every user-installable storage: those with a
- * Switch 2 id (04...), or all the others. quiet is for listings repeated on
- * every poll. */
+ * Switch 2 id (04...), or all the others. A Switch 2 Edition under a 01... id
+ * is probed in both its Application and Patch content metas. quiet is for
+ * listings repeated on every poll. */
 static size_t collectCandidates(bool switch2, bool quiet) {
     static const NcmStorageId storages[] = {
         NcmStorageId_BuiltInUser,
@@ -76,44 +148,64 @@ static size_t collectCandidates(bool switch2, bool quiet) {
             }
             continue;
         }
-        s32 total = 0;
-        s32 written = 0;
-        rc = ncmContentMetaDatabaseListApplication(
-            &db, &total, &written, g_listed, DONOR_LISTING_MAX,
-            NcmContentMetaType_Application);
-        if (R_FAILED(rc)) {
-            if (!quiet) {
-                logLine("donor: list on storage %u failed (0x%x)",
-                        (unsigned)storages[s], (unsigned)rc);
-            }
-            ncmContentMetaDatabaseClose(&db);
-            continue;
-        }
-        if (written < 0) {
-            written = 0;
-        }
-        if (written > (s32)DONOR_LISTING_MAX) {
-            written = (s32)DONOR_LISTING_MAX;
-        }
-        if (!quiet && written < total && written == (s32)DONOR_LISTING_MAX) {
-            logLine("donor: %d entries on storage %u, only the first %u "
-                    "are considered", (int)total, (unsigned)storages[s],
-                    (unsigned)DONOR_LISTING_MAX);
-        }
-        if (!quiet) {
-            logLine("donor: scanned %d installed application(s) on "
-                    "storage %u", (int)written, (unsigned)storages[s]);
-        }
-        for (s32 i = 0; i < written && count < DONOR_MAX_CANDIDATES; i++) {
-            const u64 program_id = g_listed[i].application_id;
-            const u8 storage_id = (u8)storages[s];
-            if (hasSwitch2Id(program_id) != switch2 ||
-                candidateSeen(g_candidates, count, program_id, storage_id)) {
+        const unsigned passes = switch2 ? 2u : 1u;
+        for (unsigned pass = 0;
+             pass < passes && count < DONOR_MAX_CANDIDATES; pass++) {
+            const NcmContentMetaType meta_type =
+                pass == 0u ? NcmContentMetaType_Application
+                           : NcmContentMetaType_Patch;
+            s32 total = 0;
+            s32 written = 0;
+            rc = ncmContentMetaDatabaseListApplication(
+                &db, &total, &written, g_listed, DONOR_LISTING_MAX,
+                meta_type);
+            if (R_FAILED(rc)) {
+                if (!quiet) {
+                    logLine("donor: %s list on storage %u failed (0x%x)",
+                            pass == 0u ? "application" : "patch",
+                            (unsigned)storages[s], (unsigned)rc);
+                }
                 continue;
             }
-            g_candidates[count].program_id = program_id;
-            g_candidates[count].storage_id = storage_id;
-            count++;
+            if (written < 0) {
+                written = 0;
+            }
+            if (written > (s32)DONOR_LISTING_MAX) {
+                written = (s32)DONOR_LISTING_MAX;
+            }
+            if (pass == 0u && !quiet && written < total &&
+                written == (s32)DONOR_LISTING_MAX) {
+                logLine("donor: %d entries on storage %u, only the first %u "
+                        "are considered", (int)total,
+                        (unsigned)storages[s], (unsigned)DONOR_LISTING_MAX);
+            }
+            if (pass == 0u && !quiet) {
+                logLine("donor: scanned %d installed application(s) on "
+                        "storage %u", (int)written, (unsigned)storages[s]);
+            }
+            for (s32 i = 0; i < written && count < DONOR_MAX_CANDIDATES;
+                 i++) {
+                const u64 application_id = g_listed[i].application_id;
+                const u8 storage_id = (u8)storages[s];
+                if (hasSwitch2Id(application_id)) {
+                    if (switch2 && pass == 0u) {
+                        addCandidate(application_id, storage_id, &count);
+                    }
+                    continue;
+                }
+                if (!hasSwitch1Id(application_id)) {
+                    continue;
+                }
+                if (!switch2) {
+                    if (pass == 0u) {
+                        addCandidate(application_id, storage_id, &count);
+                    }
+                    continue;
+                }
+                collectEditionPrograms(&db, &g_listed[i].key,
+                                       application_id, storage_id, quiet,
+                                       &count);
+            }
         }
         ncmContentMetaDatabaseClose(&db);
     }
@@ -130,13 +222,61 @@ static uint64_t fingerprintCandidates(size_t count) {
     return count == 0u ? 0u : hash | 1u;
 }
 
+static void fingerprintStep(uint64_t* hash, uint64_t value) {
+    *hash = (*hash ^ value) * 0x100000001b3ull;
+}
+
 uint64_t donorInstalledFingerprint(void) {
+    static const NcmStorageId storages[] = {
+        NcmStorageId_BuiltInUser,
+        NcmStorageId_SdCard,
+        NcmStorageId_GameCard,
+    };
     if (R_FAILED(ncmInitialize())) {
         return 0;
     }
-    const size_t count = collectCandidates(true, true);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    size_t entries = 0;
+    for (size_t s = 0; s < sizeof(storages) / sizeof(storages[0]); s++) {
+        NcmContentMetaDatabase db;
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, storages[s]))) {
+            continue;
+        }
+        for (unsigned pass = 0; pass < 2u; pass++) {
+            const NcmContentMetaType meta_type =
+                pass == 0u ? NcmContentMetaType_Application
+                           : NcmContentMetaType_Patch;
+            s32 total = 0;
+            s32 written = 0;
+            const Result rc = ncmContentMetaDatabaseListApplication(
+                &db, &total, &written, g_listed, DONOR_LISTING_MAX,
+                meta_type);
+            if (R_FAILED(rc)) {
+                continue;
+            }
+            if (written < 0) {
+                written = 0;
+            }
+            if (written > (s32)DONOR_LISTING_MAX) {
+                written = (s32)DONOR_LISTING_MAX;
+            }
+            for (s32 i = 0; i < written; i++) {
+                const NcmApplicationContentMetaKey* listed =
+                    &g_listed[i];
+                fingerprintStep(&hash, listed->application_id);
+                fingerprintStep(&hash, listed->key.id);
+                fingerprintStep(
+                    &hash, ((uint64_t)listed->key.version << 8u) |
+                               listed->key.type);
+                fingerprintStep(&hash,
+                                ((uint64_t)storages[s] << 8u) | pass);
+                entries++;
+            }
+        }
+        ncmContentMetaDatabaseClose(&db);
+    }
     ncmExit();
-    return fingerprintCandidates(count);
+    return entries == 0u ? 0u : hash | 1u;
 }
 
 static Result openLoaderRoot(Handle* out) {

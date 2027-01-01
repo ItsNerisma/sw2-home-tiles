@@ -74,6 +74,11 @@ static void testNaming(void) {
     uint64_t parsed = 0;
     assert(titleIdParse16("0400F00000006000", 16u, &parsed));
     assert(parsed == TITLE_ID_FROM_INDEX(3u));
+    assert(titleIdEditionProgram(0x0100f2c0115b6000ull, 1u) ==
+           0x0400f2c0115b6001ull);
+    assert(titleIdEditionProgram(0x0100f2c0115b6000ull, 0u) == 0u);
+    assert(titleIdEditionProgram(0x0100f2c0115b6000ull, 0x10u) == 0u);
+    assert(titleIdEditionProgram(0x0400c3f00006e000ull, 1u) == 0u);
 
     assert(titlePathIsNro("app.nro"));
     assert(titlePathIsNro("APP.NRO"));
