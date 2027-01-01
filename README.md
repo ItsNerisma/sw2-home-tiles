@@ -94,9 +94,9 @@ Version 0.3.0 and older cannot do this: [copy the new files](#install) by hand o
 
 **An app is missing.** Its file must be at most one folder below `/switch`. System modules are not supported.
 
-**No new tiles appear.** Open the companion, from a homebrew menu if it has no tile: the top of the screen says **Donor ready** or **No donor**. To create tiles, the plugin needs a Switch 2 donor once: a native Switch 2 game or app, installed or on a game card, or a compatible donor file from SeedSwap or sw2-nro-forwarder. A Switch 1 game or cartridge cannot serve as donor. Neither could the one Switch 2 Edition cartridge reported so far, *Zelda: Tears of the Kingdom*.
+**No new tiles appear.** Open the companion, from a homebrew menu if it has no tile: the top of the screen says **Donor ready** or **No donor**. To create tiles, the plugin needs a Switch 2 donor once: a native Switch 2 game or app, installed or on a game card, or a compatible donor file from SeedSwap or sw2-nro-forwarder. A Switch 2 Edition cartridge can also provide the Switch 2 program it carries. A plain Switch 1 game or cartridge cannot serve as donor.
 
-Without a donor, install or insert a Switch 2 game, close any running app, the companion included, and wait on HOME. The plugin looks for a new donor every five seconds. If the companion still says **No donor** after a minute, restart the console with the game installed or inserted. The `donor:` lines of the plugin log, in `/switch/sw2-home-tiles/logs/`, say why each game was refused.
+Without a donor, install or insert a Switch 2 game or a Switch 2 Edition cartridge, close any running app, the companion included, and wait on HOME. The plugin looks for a new donor every five seconds. If the companion still says **No donor** after a minute, restart the console with the game installed or inserted. The `donor:` lines of the plugin log, in `/switch/sw2-home-tiles/logs/`, say why each game was refused.
 
 The plugin saves the donor as `donor.npdm` and `codeinfo.bin` in `/switch/sw2-home-tiles/config/`. You can then remove the game, cartridge or file it came from. Keep these two files when you change SD card.
 
