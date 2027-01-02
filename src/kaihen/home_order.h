@@ -8,6 +8,10 @@
 void homeOrderSave(uint64_t title_base);
 void homeOrderStart(void);
 
+/* Call before reinstalling tiles, which puts them in front, with the current
+ * listing. homeOrderPoll then puts every title back in its place. */
+void homeOrderKeep(const RegistryMenu* menu, uint64_t title_base);
+
 /* Call once per start, before the tiles are installed. When some are missing
  * from HOME and no order was saved, an older plugin removed them: put the games
  * in front, since the order they had is lost. */

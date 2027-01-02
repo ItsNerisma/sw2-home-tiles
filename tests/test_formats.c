@@ -816,6 +816,19 @@ static void testIconFallbackAndInvalidTitle(void) {
     assert(ncaBuildTitleSet(&input, &set, err, sizeof(err)));
     ncaTitleSetFree(&set);
 
+    /* StartupUserAccount: Required. The NACP starts with the title name. */
+    input.needs_user = true;
+    assert(ncaBuildTitleSet(&input, &set, err, sizeof(err)));
+    const uint8_t* control = set.nca[NCA_INDEX_CONTROL];
+    size_t nacp = 0;
+    while (memcmp(control + nacp, "Icon Test", 10u) != 0) {
+        nacp++;
+        assert(nacp + 0x4000u <= set.nca_size[NCA_INDEX_CONTROL]);
+    }
+    assert(control[nacp + 0x3025u] == 1u);
+    ncaTitleSetFree(&set);
+    input.needs_user = false;
+
     input.donor_npdm = narrow;
     input.donor_npdm_len = narrow_size;
     input.title_id = TITLE_ID_FROM_INDEX(0u);

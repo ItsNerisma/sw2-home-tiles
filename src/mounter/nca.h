@@ -26,6 +26,7 @@ typedef struct {
     const char* version;
     const uint8_t* icon_jpeg; /* NULL or invalid uses the default icon. */
     size_t icon_jpeg_len;
+    bool needs_user; /* HOME selects a user at launch and passes it on. */
 } NcaTitleInput;
 
 typedef struct {

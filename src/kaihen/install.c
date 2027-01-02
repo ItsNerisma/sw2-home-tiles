@@ -8,13 +8,16 @@
 #include "mounter/nso.h"
 #include "mounter/titles.h"
 #include "sw2log.h"
+#include "users.h"
 #include "../shared/title_files.h"
 #include "../shared/title_id.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -31,6 +34,7 @@ typedef struct {
     bool registered_here;
     bool needs_repair;
     bool has_file_stat;
+    bool needs_user; /* As last built. Valid with has_file_stat. */
     RegisteredTitleInfo registration;
     uint64_t file_size;
     uint64_t file_mtime_sec;
@@ -48,6 +52,7 @@ static DonorNpdm g_donor;
 static uint64_t g_title_base;
 static bool g_available;
 static bool g_started;
+static bool g_needs_user;
 static InstallEntry g_entries[INSTALL_SLOT_COUNT];
 static uint64_t g_menu_dirty_ids[INSTALL_SLOT_COUNT];
 static size_t g_menu_dirty_count;
@@ -258,6 +263,7 @@ static void rememberFileStat(InstallEntry* entry, const TitleEntry* current) {
     entry->file_mtime_sec = current->mtime_sec;
     entry->file_mtime_nsec = current->mtime_nsec;
     entry->has_file_stat = true;
+    entry->needs_user = g_needs_user;
 }
 
 static void rememberRegistration(InstallEntry* entry,
@@ -341,6 +347,7 @@ static bool buildEntrySet(uint64_t title_id, const TitleEntry* current,
     input.name = title_name;
     input.author = author;
     input.version = version;
+    input.needs_user = g_needs_user;
     snprintf(name, INSTALL_TITLE_NAME_BYTES, "%s", title_name);
 
     char err[256];
@@ -413,6 +420,45 @@ static bool statChanged(const InstallEntry* entry, const TitleEntry* current) {
     return !entry->has_file_stat || entry->file_size != current->size ||
            entry->file_mtime_sec != current->mtime_sec ||
            entry->file_mtime_nsec != current->mtime_nsec;
+}
+
+/* With a single profile, HOME passes the user on without a question, so there is
+ * nothing to bypass. On an error, the last known answer stays, so that a bad
+ * read does not reinstall every tile. */
+static void readNeedsUser(void) {
+    static bool asked;
+    static bool single;
+    if (access(MOUNTER_ASK_USER_PATH, F_OK) == 0) {
+        asked = true;
+    } else if (errno == ENOENT) {
+        asked = false;
+    }
+    (void)usersReadSingle(&single);
+    const bool needs_user = asked || single;
+    if (needs_user != g_needs_user) {
+        logLine("install: user selection %s",
+                !needs_user ? "bypassed" : asked ? "kept" : "kept (single profile)");
+        g_needs_user = needs_user;
+    }
+}
+
+/* Replacing a tile deletes its contents, so a running one only takes the new
+ * setting once it is closed. */
+static bool settingChanged(const InstallEntry* entry, uint64_t running_id) {
+    return entry->has_registration && entry->has_file_stat &&
+           entry->needs_user != g_needs_user && entry->title_id != running_id;
+}
+
+bool installReadSettings(uint64_t running_id) {
+    readNeedsUser();
+    for (unsigned slot = 0; slot < INSTALL_SLOT_COUNT; slot++) {
+        /* A failed tile waits for its next attempt. */
+        if (g_entries[slot].failures == 0u &&
+            settingChanged(&g_entries[slot], running_id)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool failedStatChanged(const InstallEntry* entry,
@@ -531,7 +577,8 @@ bool installPoll(uint64_t running_id,
         InstallEntry* entry = &g_entries[slot];
         entry->tracked = true;
         if (entry->has_registration && !entry->needs_repair &&
-            !statChanged(entry, current)) {
+            !statChanged(entry, current) &&
+            !settingChanged(entry, running_id)) {
             continue;
         }
         tryRebuildEntry(entry, current, now);

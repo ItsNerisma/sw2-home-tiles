@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "kaihen/users.h"
 #include "kaihen/home.h"
 #include "mounter/donor.h"
 #include "mounter/registry.h"
@@ -32,6 +33,11 @@ static bool duplicate, incomplete, ns_failed;
 static const MounterTitleRecord installed = {
     .title_id = APP_ID, .info = {.valid = true, .storage_id = 1},
 };
+
+bool usersReadSingle(bool* single) {
+    *single = false;
+    return true;
+}
 
 bool registryInitialize(void) { return true; }
 void registryExit(void) {}

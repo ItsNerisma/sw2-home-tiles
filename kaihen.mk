@@ -11,14 +11,13 @@ KAIHEN_ARCHIVE ?= $(KAIHEN_DEPS).tar.gz
 KAIHEN_SDK := $(KAIHEN_DEPS)/libkaihen
 KAIHEN_LIB := $(KAIHEN_SDK)/build/libkaihen_plugin.a
 KAIHEN_FLAGS := -I$(KAIHEN_SDK)/include $(CFLAGS)
-KAIHEN_OUT := $(BUILD)/kaihen/plugins/$(APP_NAME)
-KAIHEN_PLUGIN := $(KAIHEN_OUT)/$(APP_NAME)
+KAIHEN_PLUGIN := $(BUILD)/$(APP_NAME)
 KAIHEN_CATALOG_SRC := src/kaihen/home.c src/kaihen/home_order.c src/kaihen/install.c \
     src/mounter/titles.c src/mounter/nro.c src/mounter/nso.c \
     src/mounter/npdm.c src/mounter/nca.c src/mounter/donor.c \
     src/mounter/default_icon.c src/shared/sha256.c
 KAIHEN_PLUGIN_SRC := src/kaihen/plugin.c src/kaihen/heap.c \
-    src/kaihen/running.c src/kaihen/fs_patch.c \
+    src/kaihen/running.c src/kaihen/users.c src/kaihen/fs_patch.c \
     src/kaihen/donor_fetch.c src/shared/title_files.c \
     src/shared/tile_order.c \
     src/mounter/power.c src/mounter/tickets.c src/mounter/ticket.c \

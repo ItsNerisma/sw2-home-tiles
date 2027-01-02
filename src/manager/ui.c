@@ -764,6 +764,17 @@ static int drawDialog(const Canvas* canvas, int height) {
     return top;
 }
 
+static bool settingAvailable(const Ui* ui, UiSetting setting) {
+    if (setting == UI_SETTING_RECENT) {
+        return ui->catalog->order_enabled;
+    }
+    return setting != UI_SETTING_BYPASS_USER || !ui->single_user;
+}
+
+bool uiCanChangeSetting(const Ui* ui) {
+    return settingAvailable(ui, ui->setting);
+}
+
 static void drawSetting(const Ui* ui, const Canvas* canvas, UiSetting setting,
                         int top) {
     static const char* const texts[UI_SETTING_COUNT][3] = {
@@ -776,29 +787,41 @@ static void drawSetting(const Ui* ui, const Canvas* canvas, UiSetting setting,
         [UI_SETTING_RESET] = {"Reset the order",
                               "Sorts the tiles by last played, as HOME does.",
                               "Turns off Custom order and forgets your list."},
+        [UI_SETTING_BYPASS_USER] = {
+            "Bypass user selection",
+            "On: homebrew tiles start without asking who is playing.",
+            "Off: HOME asks, for homebrews that need a user."},
     };
     const Catalog* catalog = ui->catalog;
     const int left = (UI_WIDTH_PX - DIALOG_WIDTH) / 2 + 20;
     const int width = DIALOG_WIDTH - 40;
-    const bool available =
-        setting != UI_SETTING_RECENT || catalog->order_enabled;
+    const bool available = settingAvailable(ui, setting);
+    static const char* const single_user[3] = {
+        "Bypass user selection",
+        "Not needed: this console has a single user.",
+        "Homebrew tiles start with that user, without asking."};
+    const char* const* text =
+        setting == UI_SETTING_BYPASS_USER && !available ? single_user
+                                                        : texts[setting];
     if (setting == ui->setting) {
         drawRoundBox(canvas, left, top, width, SETTING_HEIGHT, PANEL_CORNER,
                      ACCENT);
         drawRoundBox(canvas, left + 3, top + 3, width - 6, SETTING_HEIGHT - 6,
                      PANEL_CORNER - 3, PANEL);
     }
-    drawLeft(canvas, texts[setting][0], left + 24, top + 22, 20, width - 120,
+    drawLeft(canvas, text[0], left + 24, top + 22, 20, width - 120,
              available ? TEXT : DIM_TEXT);
     for (int i = 1; i < 3; i++) {
-        drawLeft(canvas, texts[setting][i], left + 24, top + 25 + 22 * i, 16,
+        drawLeft(canvas, text[i], left + 24, top + 25 + 22 * i, 16,
                  width - 120, DIM_TEXT);
     }
     if (setting != UI_SETTING_RESET) {
-        drawSwitch(canvas,
-                   setting == UI_SETTING_ORDER ? catalog->order_enabled
-                                               : catalog->recent_first,
-                   available, left + width - 24, top + SETTING_HEIGHT / 2);
+        const bool on = setting == UI_SETTING_ORDER    ? catalog->order_enabled
+                        : setting == UI_SETTING_RECENT ? catalog->recent_first
+                                                       : catalog->bypass_user &&
+                                                             available;
+        drawSwitch(canvas, on, available, left + width - 24,
+                   top + SETTING_HEIGHT / 2);
     }
 }
 
@@ -815,7 +838,7 @@ static void drawSettings(const Ui* ui, const Canvas* canvas) {
                                  TEXT);
     if (ui->setting == UI_SETTING_RESET) {
         drawButton(canvas, "A", "Reset", close - 32, middle, TEXT);
-    } else if (ui->setting == UI_SETTING_ORDER || ui->catalog->order_enabled) {
+    } else if (uiCanChangeSetting(ui)) {
         drawButton(canvas, "A", "Change", close - 32, middle, TEXT);
     }
 }

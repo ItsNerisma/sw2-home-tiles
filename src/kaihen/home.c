@@ -123,6 +123,9 @@ uint32_t homePoll(uint64_t running_id, bool allow_install) {
     }
     titlesPoll(g_reserved, ready);
     if (titlesFlush() && titlesCanReconcile() && ready && allow_install) {
+        if (installReadSettings(running_id)) {
+            homeOrderKeep(&g_menu, g_title_base);
+        }
         const bool changed = installPoll(running_id, g_installed);
         homeOrderPoll(&g_menu, changed);
     }

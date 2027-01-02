@@ -23,6 +23,7 @@ typedef enum {
     UI_SETTING_ORDER,
     UI_SETTING_RECENT,
     UI_SETTING_RESET,
+    UI_SETTING_BYPASS_USER,
     UI_SETTING_COUNT,
 } UiSetting;
 
@@ -46,6 +47,7 @@ typedef struct {
     size_t move_origin;  /* Slot in catalog->order before the move. */
     UiDialog dialog;
     UiSetting setting;   /* The selected line of the settings. */
+    bool single_user;    /* The plugin then never bypasses the selection. */
     const char* update_tag; /* A newer release that R installs, or NULL. */
     const char* busy;       /* Over the screen while nothing answers, or NULL. */
 } Ui;
@@ -79,6 +81,9 @@ size_t uiTileAt(const Ui* ui, size_t slot);
 /* Keeps the selection and the scroll on the grid after a tile leaves the
  * catalog. */
 void uiTileRemoved(Ui* ui);
+
+/* False when the selected setting has no effect and A must not change it. */
+bool uiCanChangeSetting(const Ui* ui);
 
 /* Draws everything, as opaque RGBA8 pixels stored row by row. */
 void uiDraw(const Ui* ui, uint32_t* pixels, size_t stride_px);

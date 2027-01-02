@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "kaihen/users.h"
 #include "kaihen/donor_fetch.h"
 #include "kaihen/home.h"
 #include "mounter/donor.h"
@@ -53,7 +54,14 @@ static uint64_t g_ns_order[64];
 static size_t g_ns_order_count;
 static uint64_t g_touch_log[64];
 static size_t g_touch_count;
+/* Like HOME, show a title that was just registered in front. */
+static bool g_register_in_front;
 #define GAME_ID UINT64_C(0x0100000000001000)
+
+bool usersReadSingle(bool* single) {
+    *single = false;
+    return true;
+}
 
 bool registryInitialize(void) {
     return true;
@@ -169,6 +177,15 @@ bool registryRegisterTitle(uint64_t title_id, const NcaTitleSet* set,
     }
     g_installed_records[at].title_id = title_id;
     g_installed_records[at].info = *out_info;
+    if (g_register_in_front) {
+        size_t place = 0;
+        while (place < g_ns_order_count && g_ns_order[place] != title_id) {
+            place++;
+        }
+        assert(place < g_ns_order_count);
+        memmove(g_ns_order + 1, g_ns_order, place * sizeof(g_ns_order[0]));
+        g_ns_order[0] = title_id;
+    }
     return true;
 }
 
@@ -231,6 +248,7 @@ static void resetMocks(void) {
     g_menu_listings = 0;
     g_ns_order_count = 0u;
     g_touch_count = 0u;
+    g_register_in_front = false;
     memset(g_ns_order, 0, sizeof(g_ns_order));
     memset(g_touch_log, 0, sizeof(g_touch_log));
 }
@@ -1627,6 +1645,51 @@ static void testOrderAcrossRestart(void) {
     printf("[PASS] a restart keeps the order of HOME\n");
 }
 
+static void testAskUserKeepsOrder(void) {
+    resetFixture();
+    makeNroFileFs("/switch/alpha.nro", "Alpha", NULL);
+    makeNroFileFs("/switch/beta.nro", "Beta", NULL);
+    startCatalog();
+    pollOnce();
+    const uint64_t alpha = TITLE_ID_FROM_INDEX(0u);
+    const uint64_t beta = TITLE_ID_FROM_INDEX(1u);
+    const uint64_t second = GAME_ID + 0x2000u;
+    const uint64_t mine[] = {GAME_ID, beta, second, alpha};
+    memcpy(g_ns_order, mine, sizeof(mine));
+    g_ns_order_count = 4;
+    pollOnce();
+    const size_t registered = g_register_count;
+    g_register_in_front = true;
+
+    writeText(MOUNTER_ASK_USER_PATH, "");
+    pollOnce();
+    assert(g_register_count == registered + 2);
+    expectHome(mine, 4);
+    pollTwice();
+    assert(g_register_count == registered + 2);
+
+    // The companion is a tile too: it changes after it is closed.
+    assert(unlink(MOUNTER_ASK_USER_PATH) == 0);
+    const uint64_t running[] = {beta, GAME_ID, second, alpha};
+    memcpy(g_ns_order, running, sizeof(running));
+    homePoll(beta, true);
+    assert(g_register_count == registered + 3);
+    expectHome(running, 4);
+    pollOnce();
+    assert(g_register_count == registered + 4);
+    expectHome(running, 4);
+
+    // A saved list still decides.
+    writeText(MOUNTER_DIR "/order.txt",
+              "position=before\nalpha.nro\nbeta.nro\n");
+    writeText(MOUNTER_ASK_USER_PATH, "");
+    pollOnce();
+    const uint64_t listed[] = {alpha, beta, GAME_ID, second};
+    expectHome(listed, 4);
+    assert(unlink(MOUNTER_ASK_USER_PATH) == 0);
+    printf("[PASS] asking for a user reinstalls the tiles in place\n");
+}
+
 /* Version 0.4.0 removes its tiles without saving the order. */
 static void updateFromOldPlugin(const uint64_t* left, size_t count) {
     homeStop(0);
@@ -1766,6 +1829,7 @@ int main(void) {
     testOrderDuringLaunch();
     testOrderWithGames();
     testOrderAcrossRestart();
+    testAskUserKeepsOrder();
     testUpdateFromOldPlugin();
     testResetFromCompanion();
 

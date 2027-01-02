@@ -93,9 +93,24 @@ static void testPages(void) {
     printf("[PASS] pages and empty grid\n");
 }
 
+static void testSettings(void) {
+    Ui ui = {.catalog = &g_catalog, .setting = UI_SETTING_BYPASS_USER};
+    assert(uiCanChangeSetting(&ui));
+    ui.single_user = true;
+    assert(!uiCanChangeSetting(&ui));
+    ui.setting = UI_SETTING_ORDER;
+    assert(uiCanChangeSetting(&ui));
+    ui.setting = UI_SETTING_RECENT;
+    g_catalog.order_enabled = false;
+    assert(!uiCanChangeSetting(&ui));
+    g_catalog.order_enabled = true;
+    assert(uiCanChangeSetting(&ui));
+}
+
 int main(void) {
     testHiddenLast();
     testMove();
     testPages();
+    testSettings();
     return 0;
 }

@@ -451,6 +451,7 @@ bool catalogLoad(Catalog* catalog, const char* own_path,
     memset(homebrew, 0, sizeof(homebrew));
     catalog->count = 0;
     catalog->unmatched_count = 0;
+    catalog->bypass_user = access(MOUNTER_ASK_USER_PATH, F_OK) != 0;
     FILE* file = fopen(MOUNTER_IDS_PATH, "rb");
     if (!file && errno == ENOENT) {
         /* The plugin was interrupted while replacing ids.txt. */
@@ -629,4 +630,17 @@ bool catalogResetOrder(Catalog* catalog, const uint32_t* last_played) {
     catalog->order_enabled = false;
     catalog->recent_first = true;
     return true;
+}
+
+bool catalogSetBypassUser(Catalog* catalog, bool bypass_user) {
+    bool ok;
+    if (bypass_user) {
+        ok = remove(MOUNTER_ASK_USER_PATH) == 0 || errno == ENOENT;
+    } else {
+        FILE* file = fopen(MOUNTER_ASK_USER_PATH, "wb");
+        ok = file && fclose(file) == 0;
+    }
+    ok = commitSd() && ok;
+    catalog->bypass_user = access(MOUNTER_ASK_USER_PATH, F_OK) != 0;
+    return ok && catalog->bypass_user == bypass_user;
 }

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "kaihen/install.h"
+#include "kaihen/users.h"
 #include "mounter/donor.h"
 #include "mounter/registry.h"
 #include "mounter/titles.h"
@@ -32,6 +33,8 @@ static uint64_t g_deleted_id;
 static bool g_fetch_succeeds;
 static bool g_fetch_mounter_host;
 static int g_fetch_calls;
+static bool g_users_answer = true;
+static bool g_users_single;
 
 static void writeLe32(uint8_t* p, uint32_t value) {
     p[0] = (uint8_t)(value & 0xFFu);
@@ -171,6 +174,13 @@ static NsoKind classifyNso(const char* path) {
     return kind == NSO_KIND_SYS ? NSO_KIND_EXCLUDED : kind;
 }
 
+bool usersReadSingle(bool* single) {
+    if (g_users_answer) {
+        *single = g_users_single;
+    }
+    return g_users_answer;
+}
+
 bool registryInitialize(void) { return true; }
 void registryExit(void) {}
 
@@ -307,6 +317,68 @@ static void testFreshInstall(void) {
     installStop(0);
     assert(g_retract_count == 1u && g_retracted[0] == g_registered[0]);
     assert(g_remove_count == 0u);
+}
+
+static void testAskUser(void) {
+    resetMocks();
+    (void)unlink(MOUNTER_IDS_PATH);
+    bool adopted[MOUNTER_TITLE_ID_COUNT] = {false};
+    writeNro("./switch/apps/game.nro");
+    assert(installStart("."));
+    const uint64_t base = installTitleBase();
+    assert(titlesInitialize(base, installAllowsTitleId, classifyNso));
+    syncTitles(adopted);
+    const MounterTitleRecord* installed[MOUNTER_TITLE_ID_COUNT] = {0};
+    installPoll(0, installed);
+    assert(g_register_count == 1u);
+    const uint64_t id = g_registered[0];
+
+    // A running tile keeps its contents until it is closed.
+    writeBytes(MOUNTER_ASK_USER_PATH, "", 0);
+    assert(!installReadSettings(id));
+    installPoll(id, installed);
+    assert(g_register_count == 1u && g_remove_count == 0u);
+    assert(installReadSettings(0));
+    installPoll(0, installed);
+    assert(g_register_count == 2u && g_remove_count == 1u);
+    assert(g_registered[1] == id);
+    assert(memcmp(g_registered_content[0][NCA_INDEX_CONTROL],
+                  g_registered_content[1][NCA_INDEX_CONTROL], 16u) != 0);
+    assert(!installReadSettings(0));
+    installPoll(0, installed);
+    assert(g_register_count == 2u);
+
+    // Turning it off restores the first tile.
+    assert(unlink(MOUNTER_ASK_USER_PATH) == 0);
+    assert(installReadSettings(0));
+    installPoll(0, installed);
+    assert(g_register_count == 3u && g_remove_count == 2u);
+    assert(memcmp(g_registered_content[0], g_registered_content[2],
+                  sizeof(g_registered_content[0])) == 0);
+
+    // With a single profile, HOME passes the user without a question.
+    g_users_single = true;
+    assert(installReadSettings(0));
+    installPoll(0, installed);
+    assert(g_register_count == 4u);
+    assert(memcmp(g_registered_content[1], g_registered_content[3],
+                  sizeof(g_registered_content[1])) == 0);
+    writeBytes(MOUNTER_ASK_USER_PATH, "", 0);
+    assert(!installReadSettings(0)); // The same tiles either way.
+    assert(unlink(MOUNTER_ASK_USER_PATH) == 0);
+
+    // A console that stops answering keeps the tiles as they are.
+    g_users_answer = false;
+    g_users_single = false;
+    assert(!installReadSettings(0));
+    g_users_answer = true;
+    assert(installReadSettings(0));
+    installPoll(0, installed);
+    assert(g_register_count == 5u);
+
+    installStop(0);
+    assert(unlink("./switch/apps/game.nro") == 0);
+    (void)unlink(MOUNTER_IDS_PATH);
 }
 
 static void testAdoptAndRepair(void) {
@@ -573,6 +645,7 @@ int main(void) {
 
     testFreshInstall();
     testNroInstall();
+    testAskUser();
     testAdoptAndRepair();
     testConsoleDeletion();
     testSwitch1DonorIgnored();

@@ -235,6 +235,15 @@ void homeOrderSave(uint64_t title_base) {
     (void)tileOrderSaveOnce(ids, count);
 }
 
+void homeOrderKeep(const RegistryMenu* menu, uint64_t title_base) {
+    if (g_last_count > 0) {
+        return; // An earlier order is still waiting to be restored.
+    }
+    g_last_count = homeIds(menu, title_base, g_last_ids);
+    g_last_guessed = false;
+    g_restore_polls = 0;
+}
+
 static void loadOnce(void) {
     g_last_count = 0;
     g_last_guessed = false;

@@ -496,7 +496,8 @@ static void trimAscii(const char* text, const char** out, size_t* out_len) {
 }
 
 static bool buildNacp(uint64_t title_id, const char* name, const char* author,
-                      const char* version, uint8_t out[NACP_BYTES],
+                      const char* version, bool needs_user,
+                      uint8_t out[NACP_BYTES],
                       char* err, size_t err_cap) {
     const char* name_ptr = NULL;
     const char* author_ptr = NULL;
@@ -530,9 +531,9 @@ static bool buildNacp(uint64_t title_id, const char* name, const char* author,
         memcpy(out + base, name_ptr, name_len);
         memcpy(out + base + 0x200u, author_ptr, author_len);
     }
-    /* StartupUserAccount: None. HOME launches the tile without asking for a
-     * user, so the program gets no preselected user. */
-    out[0x3025u] = 0u;
+    /* StartupUserAccount: Required or None. With None, HOME asks nothing but
+     * the program gets no preselected user. */
+    out[0x3025u] = needs_user ? 1u : 0u;
     writeLe32(out + 0x302Cu, 1u); /* SupportedLanguageFlag: American English */
     out[0x3035u] = 2u; /* VideoCapture: On */
     writeLe64(out + 0x3038u, title_id);
@@ -680,7 +681,7 @@ bool ncaBuildTitleSet(const NcaTitleInput* input, NcaTitleSet* out, char* err,
         nacp = (uint8_t*)malloc(NACP_BYTES);
         if (!nacp ||
             !buildNacp(input->title_id, input->name, input->author,
-                       input->version, nacp, err, err_cap)) {
+                       input->version, input->needs_user, nacp, err, err_cap)) {
             goto fail;
         }
         const MemEntry entries[2] = {

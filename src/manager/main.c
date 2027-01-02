@@ -291,13 +291,38 @@ static void resetOrder(App* app) {
     }
 }
 
+/* Returns false when the count is not known, which keeps the setting usable. */
+static bool hasSingleUser(void) {
+    s32 count = 0;
+    if (R_FAILED(accountInitialize(AccountServiceType_Application))) {
+        return false;
+    }
+    const Result rc = accountGetUserCount(&count);
+    accountExit();
+    return R_SUCCEEDED(rc) && count == 1;
+}
+
+static void toggleBypassUser(App* app) {
+    if (catalogSetBypassUser(&g_catalog, !g_catalog.bypass_user)) {
+        app->ui.message = NULL;
+    } else {
+        announce(app, "Setting not saved", "The SD card could not be written.",
+                 NotifyType_Error);
+    }
+}
+
 static void changeSetting(App* app) {
+    if (!uiCanChangeSetting(&app->ui)) {
+        return;
+    }
     const bool enabled = g_catalog.order_enabled;
     if (app->ui.setting == UI_SETTING_RESET) {
         app->ui.dialog = UI_DIALOG_RESET;
     } else if (app->ui.setting == UI_SETTING_ORDER) {
         setOrderOptions(app, !enabled, g_catalog.recent_first);
-    } else if (enabled) {
+    } else if (app->ui.setting == UI_SETTING_BYPASS_USER) {
+        toggleBypassUser(app);
+    } else {
         setOrderOptions(app, true, !g_catalog.recent_first);
     }
 }
@@ -356,6 +381,7 @@ static void handleGrid(App* app, Framebuffer* framebuffer, u64 pressed, int dx,
     } else if ((pressed & HidNpadButton_Minus) && g_catalog.count > 0) {
         ui->message = NULL;
         ui->setting = UI_SETTING_ORDER;
+        ui->single_user = hasSingleUser();
         ui->dialog = UI_DIALOG_SETTINGS;
     } else if (pressed & HidNpadButton_X) {
         ui->message = NULL;

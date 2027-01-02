@@ -29,6 +29,10 @@ uint64_t installTitleBase(void);
 /* True when title_id belongs to the donor range and this catalog. */
 bool installAllowsTitleId(uint64_t title_id);
 
+/* Reads the settings that change the contents of every tile. Returns true when
+ * the next installPoll will reinstall tiles for that reason. */
+bool installReadSettings(uint64_t running_id);
+
 /* Reconciles tiles with the registry: an application NSO is embedded as
  * main, an NRO is embedded as an NRO host forwarder. installed is the current
  * snapshot from registryListMounterTitles() indexed by slot. The caller owns

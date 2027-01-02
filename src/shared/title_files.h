@@ -20,6 +20,9 @@
 #endif
 #define MOUNTER_HIDDEN_DIR MOUNTER_DIR "/hidden"
 #define MOUNTER_HIDDEN_LIST_PATH MOUNTER_DIR "/hidden.txt"
+/* While this file exists, tiles do not bypass the user selection of HOME. The
+ * companion creates and deletes it, and the plugin reads it at each poll. */
+#define MOUNTER_ASK_USER_PATH MOUNTER_DIR "/ask-user"
 #define MOUNTER_SCAN_DIR MOUNTER_SD_PREFIX "/switch"
 #define MOUNTER_IDS_PATH MOUNTER_DIR "/ids.txt"
 #define MOUNTER_IDS_TMP_PATH MOUNTER_DIR "/ids.txt.tmp"

@@ -69,6 +69,9 @@ int main(int argc, char** argv) {
         ui.dialog = UI_DIALOG_DELETE;
     } else if (mode && strcmp(mode, "settings") == 0) {
         ui.dialog = UI_DIALOG_SETTINGS;
+        ui.single_user = getenv("PREVIEW_SINGLE_USER") != NULL;
+        const char* setting = getenv("PREVIEW_SETTING");
+        ui.setting = setting ? (UiSetting)atoi(setting) : UI_SETTING_ORDER;
     } else if (mode && strcmp(mode, "reset") == 0) {
         ui.dialog = UI_DIALOG_RESET;
     }

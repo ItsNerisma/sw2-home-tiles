@@ -415,6 +415,16 @@ static void testDelete(void) {
     printf("[PASS] delete: a missing file counts as deleted\n");
 }
 
+static void testBypassUser(void) {
+    assert(catalogLoad(&g_catalog, NULL, NULL) && g_catalog.bypass_user);
+    assert(catalogSetBypassUser(&g_catalog, false) && !g_catalog.bypass_user);
+    assert(access(MOUNTER_ASK_USER_PATH, F_OK) == 0);
+    assert(catalogLoad(&g_catalog, NULL, NULL) && !g_catalog.bypass_user);
+    assert(catalogSetBypassUser(&g_catalog, true) && g_catalog.bypass_user);
+    assert(catalogSetBypassUser(&g_catalog, true)); // Already on.
+    assert(access(MOUNTER_ASK_USER_PATH, F_OK) != 0);
+}
+
 int main(void) {
     char root[] = "/tmp/home-tiles-manager.XXXXXX";
     assert(mkdtemp(root) && chdir(root) == 0);
@@ -432,5 +442,6 @@ int main(void) {
     testGames();
     testReset();
     testDelete();
+    testBypassUser();
     return 0;
 }

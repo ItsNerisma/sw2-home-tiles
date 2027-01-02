@@ -48,6 +48,7 @@ typedef struct {
     bool order_enabled;
     /* Always true while the order is off: HOME then does it by itself. */
     bool recent_first;
+    bool bypass_user; /* Homebrew tiles start without a user. */
 } Catalog;
 
 /* Lists the entries of ids.txt whose file is still on the SD card. own_path is
@@ -86,3 +87,7 @@ bool catalogResetOrder(Catalog* catalog, const uint32_t* last_played);
 /* Keeps the saved list, including absent entries, when toggling either switch.
  * Turning the order off also resets recent_first to true. */
 bool catalogSetOrderOptions(Catalog* catalog, bool enabled, bool recent_first);
+
+/* Applies to every homebrew tile. Returns false when the SD card could not be
+ * written. `bypass_user` always matches the SD card afterwards. */
+bool catalogSetBypassUser(Catalog* catalog, bool bypass_user);

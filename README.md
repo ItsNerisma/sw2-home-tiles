@@ -69,11 +69,27 @@ Press **−** for the settings:
 | **Keep the last played tile first** | The app or game you just played stays in front, as on a standard HOME Menu, and the other tiles follow your list. When it is off, the tile goes back to its place in your list. On by default. |
 | **Reset the order** | Sorts the tiles by last played, turns off **Custom order** and forgets your list. Tiles that were never opened come last. |
 
+The same screen has **Bypass user selection**, described [below](#user-selection).
+
 The plugin checks every five seconds, so it can miss an app that you close right after opening it.
 
 The companion saves your layout in `/switch/sw2-home-tiles/config/order.txt`. New homebrews and games appear before those on the list. Hidden tiles and uninstalled games keep their place for when they come back.
 
 A layout saved by version 0.4.0 or earlier lists only homebrews. They stay in front of the games until you move a tile and save. If **Custom order** was off, the first start after the update puts the games in front, because those versions did not save the order of HOME.
+
+---
+
+### User selection
+
+By default, homebrew tiles start right away, without asking who is playing. They then get no user, which some homebrews need, for example nx2-flow to start certain games.
+
+If such a homebrew does not work, press **−** in the companion and turn off **Bypass user selection**. HOME then asks who is playing when you open a homebrew tile, and passes the user on.
+
+- The setting applies to every homebrew tile.
+- The tiles are reinstalled within a few seconds, without a restart. The tile of a running app, the companion included, changes once you close it.
+- If the console has a single user, the tiles always get that user and the setting is grayed out.
+
+Without the companion, create an empty file named `ask-user` in `/switch/sw2-home-tiles/config/` to turn the bypass off, and delete it to turn it back on.
 
 ---
 
@@ -119,7 +135,7 @@ Install devkitPro with devkitA64 and libounce, and clone [sw2-log-lib](https://g
 | Command | Result |
 | --- | --- |
 | `make` | The plugin and the companion |
-| `make kaihen` | The plugin, `build/kaihen/plugins/sw2-home-tiles/sw2-home-tiles.nso` |
+| `make kaihen` | The plugin, `build/sw2-home-tiles.nso` |
 | `make manager` | The companion, `build/sw2-tile-manager.nro` |
 | `make check test` | Syntax checks and host tests, which cannot verify HOME behavior on hardware |
 
