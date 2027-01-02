@@ -45,6 +45,53 @@
 #define FS_PATCH_BYPASS_OFFSET 0x1632d8u
 #define FS_PATCH_KEEP_OFFSET 0x1623acu
 
+typedef struct {
+    const char* name;
+    u64 hdr1;
+    u64 hdr2;
+    u64 hdrcrypto;
+    u64 hdrcrypto_ret;
+    u64 verifyhdr;
+    u64 reader;
+    u64 codeinfo;
+    u64 gate;
+    u64 externalkey;
+    u64 bypass;
+    u64 keep;
+} FsOffsets;
+
+static const FsOffsets g_offsets_23_0_1_b = {
+    .name = "23.0.1 (B)",
+    .hdr1 = FS_PATCH_HDR1_OFFSET,
+    .hdr2 = FS_PATCH_HDR2_OFFSET,
+    .hdrcrypto = FS_PATCH_HDRCRYPTO_OFFSET,
+    .hdrcrypto_ret = FS_PATCH_HDRCRYPTO_RETURN_OFFSET,
+    .verifyhdr = FS_PATCH_VERIFYHDR_OFFSET,
+    .reader = FS_PATCH_READER_OFFSET,
+    .codeinfo = FS_PATCH_CODEINFO_OFFSET,
+    .gate = FS_PATCH_GATE_OFFSET,
+    .externalkey = FS_PATCH_EXTERNALKEY_OFFSET,
+    .bypass = FS_PATCH_BYPASS_OFFSET,
+    .keep = FS_PATCH_KEEP_OFFSET,
+};
+
+/* Pre-microSD Express 23.0.1 (A) FS text layout: lower sites match (B),
+ * gate is shifted by -0xff20, and upper sites are shifted by -0xff60. */
+static const FsOffsets g_offsets_23_0_1_a = {
+    .name = "23.0.1 (A)",
+    .hdr1 = 0x2edd8u,
+    .hdr2 = 0x2f2e0u,
+    .hdrcrypto = 0x35aa4u,
+    .hdrcrypto_ret = 0x35aa8u,
+    .verifyhdr = 0x1f0ee8u,
+    .reader = 0x2de60u,
+    .codeinfo = 0x1d8bd4u,
+    .gate = 0x0f1fecu,
+    .externalkey = 0x10c084u,
+    .bypass = 0x153378u,
+    .keep = 0x15244cu,
+};
+
 #define FS_PATCH_HDR1_STOCK 0x360002a0u
 #define FS_PATCH_HDR2_STOCK 0x360034fau
 #define FS_PATCH_HDRCRYPTO_STOCK 0xd10283ffu
@@ -546,24 +593,46 @@ static ApplyOutcome applyAll(void) {
     logLine("fs: text base=0x%llx size=0x%llx",
             (unsigned long long)base, (unsigned long long)size);
 
-    const u64 hdr1 = base + FS_PATCH_HDR1_OFFSET;
-    const u64 hdr2 = base + FS_PATCH_HDR2_OFFSET;
-    const u64 hdrcrypto = base + FS_PATCH_HDRCRYPTO_OFFSET;
-    const u64 hdrcrypto_ret = base + FS_PATCH_HDRCRYPTO_RETURN_OFFSET;
-    const u64 verifyhdr = base + FS_PATCH_VERIFYHDR_OFFSET;
-    const u64 reader = base + FS_PATCH_READER_OFFSET;
-    const u64 codeinfo = base + FS_PATCH_CODEINFO_OFFSET;
-    const u64 gate = base + FS_PATCH_GATE_OFFSET;
-    const u64 externalkey = base + FS_PATCH_EXTERNALKEY_OFFSET;
-    const u64 bypass = base + FS_PATCH_BYPASS_OFFSET;
-    const u64 keep = base + FS_PATCH_KEEP_OFFSET;
-    static const u64 site_offsets[] = {
-        FS_PATCH_HDR1_OFFSET,       FS_PATCH_HDR2_OFFSET,
-        FS_PATCH_HDRCRYPTO_OFFSET,  FS_PATCH_HDRCRYPTO_RETURN_OFFSET,
-        FS_PATCH_VERIFYHDR_OFFSET,  FS_PATCH_READER_OFFSET,
-        FS_PATCH_CODEINFO_OFFSET,   FS_PATCH_GATE_OFFSET,
-        FS_PATCH_EXTERNALKEY_OFFSET, FS_PATCH_BYPASS_OFFSET,
-        FS_PATCH_KEEP_OFFSET,
+    const FsOffsets* off = &g_offsets_23_0_1_b;
+    u32 b_bypass = 0, b_keep = 0;
+    const bool b_match =
+        g_offsets_23_0_1_b.bypass + 4u <= size &&
+        g_offsets_23_0_1_b.keep + 4u <= size &&
+        R_SUCCEEDED(readWord(base + g_offsets_23_0_1_b.bypass, &b_bypass)) &&
+        R_SUCCEEDED(readWord(base + g_offsets_23_0_1_b.keep, &b_keep)) &&
+        b_bypass == FS_PATCH_BYPASS_STOCK &&
+        b_keep == FS_PATCH_KEEP_STOCK;
+    if (!b_match &&
+        g_offsets_23_0_1_a.bypass + 4u <= size &&
+        g_offsets_23_0_1_a.keep + 4u <= size) {
+        u32 a_bypass = 0, a_keep = 0;
+        if (R_SUCCEEDED(readWord(base + g_offsets_23_0_1_a.bypass, &a_bypass)) &&
+            R_SUCCEEDED(readWord(base + g_offsets_23_0_1_a.keep, &a_keep)) &&
+            a_bypass == FS_PATCH_BYPASS_STOCK &&
+            a_keep == FS_PATCH_KEEP_STOCK) {
+            off = &g_offsets_23_0_1_a;
+        }
+    }
+    logLine("fs: using layout %s", off->name);
+
+    const u64 hdr1 = base + off->hdr1;
+    const u64 hdr2 = base + off->hdr2;
+    const u64 hdrcrypto = base + off->hdrcrypto;
+    const u64 hdrcrypto_ret = base + off->hdrcrypto_ret;
+    const u64 verifyhdr = base + off->verifyhdr;
+    const u64 reader = base + off->reader;
+    const u64 codeinfo = base + off->codeinfo;
+    const u64 gate = base + off->gate;
+    const u64 externalkey = base + off->externalkey;
+    const u64 bypass = base + off->bypass;
+    const u64 keep = base + off->keep;
+    const u64 site_offsets[] = {
+        off->hdr1,       off->hdr2,
+        off->hdrcrypto,  off->hdrcrypto_ret,
+        off->verifyhdr,  off->reader,
+        off->codeinfo,   off->gate,
+        off->externalkey, off->bypass,
+        off->keep,
     };
     for (size_t i = 0; i < sizeof(site_offsets) / sizeof(site_offsets[0]);
          i++) {
